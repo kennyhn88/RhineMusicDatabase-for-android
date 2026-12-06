@@ -289,3 +289,37 @@ test('/lx/activate、/lx/remove 与 /lx/status：切换、删除、lastResolve �
     assert.deepEqual(status.scripts, []);
     assert.equal(status.bundled, true);
 });
+
+test('音质回退：脚本只声明到 flac 时，要 flac24bit 降到 flac 播，不直接失败', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const api = plugin.create(hostWithDataDir(tmp));
+    // 像星海一样只声明到 flac 的脚本。
+    const flacOnly = EXAMPLE_SCRIPT.replace(
+        "qualitys: ['128k', '320k', 'flac', 'flac24bit']",
+        "qualitys: ['128k', '320k', 'flac']",
+    );
+    assert.notEqual(flacOnly, EXAMPLE_SCRIPT);
+    const imported = await api.dispatchRoute('/lx/import', { script: flacOnly });
+    assert.equal(imported.imported.name, '洛雪示例源（仅供测试）');
+    // 应用要 flac24bit：应降到 flac 解析成功，而不是报“不支持”。
+    const playback = await api.dispatchNative('playback', [
+        { id: 'kw_118990', title: '发如雪', artist: '周杰伦', extensions: { lxSource: 'kw', songmid: '118990' } },
+        'flac24bit',
+        false,
+    ]);
+    assert.equal(playback.url, 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3');
+    assert.equal(playback.qualityId, 'flac');
+    assert.equal(playback.tier, 'lossless');
+    const status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.lastResolve.ok, true);
+    assert.equal(status.lastResolve.quality, 'flac');
+    assert.equal(status.lastResolve.requestedQuality, 'flac24bit');
+    // 128k 仍直接命中，不回退。
+    const low = await api.dispatchNative('playback', [
+        { id: 'kw_118990', title: '发如雪', artist: '周杰伦', extensions: { lxSource: 'kw', songmid: '118990' } },
+        '128k',
+        false,
+    ]);
+    assert.equal(low.qualityId, '128k');
+});

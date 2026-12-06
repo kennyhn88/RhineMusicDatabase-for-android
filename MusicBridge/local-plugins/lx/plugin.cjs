@@ -1015,6 +1015,19 @@ function qualityForRequest(qualityId) {
     return '320k';
 }
 
+/* 音质回退：脚本只声明到 flac 时，应用要 flac24bit 不能直接失败——
+// 降到脚本支持的最高音质（flac24bit → flac → 320k → 128k）。都不支持时
+// 返回原值，让 runtime.request 按原样报“不支持”错误。 */
+const QUALITY_LADDER = ['flac24bit', 'flac', '320k', '128k'];
+function pickSupportedQuality(runtime, source, requested) {
+    const start = QUALITY_LADDER.indexOf(requested);
+    const candidates = start >= 0 ? QUALITY_LADDER.slice(start) : QUALITY_LADDER;
+    for (const quality of candidates) {
+        if (runtime.supports(source, 'musicUrl', quality)) return quality;
+    }
+    return requested;
+}
+
 /* ------------------------------------------------------------------ */
 /* 插件入口：dispatchNative / dispatchRoute。                         */
 /* ------------------------------------------------------------------ */
@@ -1152,13 +1165,14 @@ async function dispatchNative(operation, args) {
             const runtime = await requireRuntime(this.host);
             const musicInfo = trackToMusicInfo(track);
             const source = musicInfo.source || 'kw';
-            const quality = qualityForRequest(qualityId);
+            const requestedQuality = qualityForRequest(qualityId);
+            const quality = pickSupportedQuality(runtime, source, requestedQuality);
             const started = Date.now();
             try {
                 const url = await runtime.request(source, 'musicUrl', { type: quality, musicInfo });
                 const host = hostOf(url);
                 recordResolve({
-                    title: track.title || '', artist: track.artist || '', source, quality, url, host,
+                    title: track.title || '', artist: track.artist || '', source, quality, requestedQuality, url, host,
                     hostAllowed: hostAllowed(url), ok: true, error: '', ms: Date.now() - started,
                 });
                 return {
@@ -1171,7 +1185,7 @@ async function dispatchNative(operation, args) {
                 };
             } catch (error) {
                 recordResolve({
-                    title: track.title || '', artist: track.artist || '', source, quality, url: '', host: '',
+                    title: track.title || '', artist: track.artist || '', source, quality, requestedQuality, url: '', host: '',
                     hostAllowed: false, ok: false,
                     error: error && error.message ? error.message : String(error), ms: Date.now() - started,
                 });
@@ -1339,14 +1353,15 @@ async function dispatchRoute(route, params) {
         const source = (params && params.source) || 'kw';
         const action = (params && params.action) || 'musicUrl';
         const musicInfo = (params && params.musicInfo) || {};
+        const requestedQuality = qualityForRequest(params && params.type);
         const started = Date.now();
         try {
             if (action === 'musicUrl') {
-                const quality = qualityForRequest(params && params.type);
+                const quality = pickSupportedQuality(runtime, source, requestedQuality);
                 const url = await runtime.request(source, 'musicUrl', { type: quality, musicInfo });
                 const host = hostOf(url);
                 recordResolve({
-                    title: musicInfo.name || '', artist: musicInfo.singer || '', source, quality, url, host,
+                    title: musicInfo.name || '', artist: musicInfo.singer || '', source, quality, requestedQuality, url, host,
                     hostAllowed: hostAllowed(url), ok: true, error: '', ms: Date.now() - started,
                 });
                 return { url };
@@ -1361,7 +1376,7 @@ async function dispatchRoute(route, params) {
         } catch (error) {
             recordResolve({
                 title: musicInfo.name || '', artist: musicInfo.singer || '', source,
-                quality: qualityForRequest(params && params.type), url: '', host: '', hostAllowed: false,
+                quality: requestedQuality, requestedQuality, url: '', host: '', hostAllowed: false,
                 ok: false, error: error && error.message ? error.message : String(error),
                 ms: Date.now() - started,
             });
