@@ -349,10 +349,18 @@ class PluginRegistry {
             const reason = String(error?.code || name)
                 .replace(/[^A-Za-z_]/g, '')
                 .slice(0, 40);
+            // 只报错误名（如 SyntaxError）定位不了问题：把原始报错信息也带上，
+            // 设备上的状态行会直接显示出是哪个文件、哪一行、什么错。
+            const detail = String(error?.message || '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 160);
             throw new PluginError(
                 503,
                 'plugin.load-failed',
-                reason ? '插件加载失败（' + reason + '）' : '插件加载失败',
+                reason
+                    ? '插件加载失败（' + reason + (detail ? '：' + detail : '') + '）'
+                    : '插件加载失败',
             );
         }
         const create = imported.create || imported.default?.create;

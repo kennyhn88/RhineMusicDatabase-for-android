@@ -48,7 +48,9 @@ Item {
         }
         title: "导入洛雪自定义源文件"
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["洛雪自定义源 (*.js)", "所有文件 (*)"]
+        // Android 的系统文件选择器（SAF）认不出 "*.js" 这个过滤器，
+        // .js 文件会直接灰掉点不了；只留“所有文件”，选完再由导入流程校验内容。
+        nameFilters: ["所有文件 (*)"]
         onAccepted: backend.importLxScript(selectedFiles)
     }
     Connections {
