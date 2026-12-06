@@ -89,4 +89,19 @@ void NativeHud::playerPanel(double x, double y, double width) {
         return;
     }
     PlaybackQueueCard::paint(model, canvas);
+    // 临时诊断（洛雪播放排障；稳定后可删）：开关在返回按钮左侧；展开时盖住队列区，
+    // 命中后加入，盖住下方队列的命中，点面板任意处收起。
+    button(lxDiagnosticsVisible ? QStringLiteral("关闭诊断") : QStringLiteral("临时诊断"),
+           x + width - 400, y + 18, 167, 54, "lx:diagnose", 14);
+    if (lxDiagnosticsVisible) {
+        const auto panel = QRectF(x + 53, y + 180, width - 106, 656);
+        fill(panel.left(), panel.top(), panel.width(), panel.height(),
+             dark ? QJsonArray{0.15, 0.15, 0.15, 1} : QJsonArray{0.929, 0.922, 0.894, 1});
+        double lineY = panel.top() + 24;
+        for (const auto &line : lxDiagnosticsText()) {
+            text(fit(line, 13, panel.width() - 24), panel.left() + 12, lineY, 13);
+            lineY += 22;
+        }
+        hit(panel.left(), panel.top(), panel.width(), panel.height(), "lx:diagnose", "关闭诊断");
+    }
 }

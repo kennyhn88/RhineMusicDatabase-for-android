@@ -95,6 +95,13 @@ class NativeHud : public QObject {
     QString modal;
     QString pluginManagerMessage;
     QString pluginDetailId;
+    // 洛雪自定义源（lx）状态缓存：/lx/status 的返回体；打开设置/管理弹窗与
+    // 诊断面板时刷新。lxStatusMessage 是给界面看的一行状态（导入结果/错误）。
+    QJsonObject lxStatus;
+    QString lxStatusMessage;
+    // 播放页临时诊断面板（lx 播放排障；稳定后可删）：是否展开 + 文本行。
+    bool lxDiagnosticsVisible = false;
+    QStringList lxDiagnosticsLines;
     QString query;
     QString formKind;
     QString formPID;
@@ -201,6 +208,7 @@ class NativeHud : public QObject {
   signals:
     void localImportRequested(bool folder);
     void pluginImportRequested();
+    void lxScriptImportRequested();
     void mvRequested();
 
   private:
@@ -391,6 +399,14 @@ class NativeHud : public QObject {
     void platformPanel(double x, double y, double width);
     void pluginsPanel(double x, double y, double width);
     void pluginDetailPanel(double x, double y, double width);
+    // 洛雪自定义源管理弹窗（设置 → 自定义源 → 管理）：列表 + 导入本地/在线。
+    void lxSourcePanel(double x, double y, double width);
+    void refreshLxStatus();
+    void lxImportFromUrl(const QString &url);
+    void lxApplyHosts(const QJsonObject &result);
+    void lxRefreshDiagnostics();
+    QStringList lxDiagnosticsText() const;
+    bool lxHostAllowed(const QString &url) const;
     void settingsPanel(double x, double y, double width);
     void paintSettingsCustomSection(const QString &renderer, const QRectF &body, double scroll);
     SettingsSchema::SettingsContext settingsContext() const;

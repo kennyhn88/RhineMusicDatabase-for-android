@@ -345,6 +345,28 @@ void NativeHud::paintSettingsCustomSection(const QString &renderer, const QRectF
         fill(body.left(), body.top() + top + 100, body.width(), 1, line);
     };
 
+    if (renderer == "lx-source") {
+        // 设置 → 基本设置 → 自定义源：只放一行状态 + 管理入口，列表与导入在管理弹窗里
+        //（对照桌面版 SettingBasic.vue 的自定义源区 + UserApiModal）。
+        const auto inited = lxStatus["inited"].toBool();
+        const auto name = lxStatus["scriptName"].toString();
+        const auto version = lxStatus["scriptVersion"].toString();
+        const auto count = lxStatus["scripts"].toArray().size();
+        const auto state = lxStatus.isEmpty()
+                               ? QStringLiteral("正在读取自定义源状态…")
+                               : inited ? QStringLiteral("当前源：") + name +
+                                              (version.isEmpty() ? QString() : " v" + version)
+                                        : QStringLiteral("脚本未初始化") +
+                                              (lxStatus["initError"].isString() && !lxStatus["initError"].toString().isEmpty()
+                                                   ? "：" + lxStatus["initError"].toString()
+                                                   : QString());
+        const auto note = state + QStringLiteral(" · 已导入 %1 个").arg(count) +
+                          (lxStatusMessage.isEmpty() ? QString() : " · " + lxStatusMessage);
+        sectionRow(4, "CUSTOM SOURCE", QStringLiteral("自定义源"), QStringLiteral("管理自定义源 ↗"),
+                   "lx:manage", QStringLiteral("管理自定义源"), note);
+        return;
+    }
+
     if (renderer == "experimental") {
         sectionRow(4, "DISC ROTATION", QStringLiteral("唱片旋转"),
                    discRotation ? QStringLiteral("开启 / 点击关闭") : QStringLiteral("关闭 / 点击了解风险"),

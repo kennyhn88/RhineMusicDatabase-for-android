@@ -600,6 +600,16 @@ double ResponsiveHudLayout::queue(ResponsiveHudCanvas &c, bool newScope, const Q
         c.field("volume", {20, y + 16, 300, 32});
         y += 62;
     }
+    // 临时诊断面板（洛雪播放排障；稳定后可删）：放队列页末尾，随滚动出现。
+    c.button({20, y, 353, 44}, s["lxDiagnosticsVisible"].toBool() ? QStringLiteral("关闭临时诊断")
+                                                                  : QStringLiteral("临时诊断（播放排障）"),
+             "lx:diagnose");
+    y += 54;
+    if (s["lxDiagnosticsVisible"].toBool()) {
+        for (const auto &line : s["lxDiagnostics"].toArray()) {
+            y = c.paragraph(line.toString(), 20, y, 12, 353, c.muted) + 8;
+        }
+    }
     return y + m_scroll + 20;
 }
 double ResponsiveHudLayout::settings(ResponsiveHudCanvas &c, const QJsonObject &s) {

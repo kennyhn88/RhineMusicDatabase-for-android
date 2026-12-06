@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <memory>
 namespace {
 // Halton(2,3) 低差异序列：8 个相位平移到 [-0.5, 0.5) 像素，覆盖 ±0.5 像素抖动范围。
 QPointF haltonJitter(int phase) {
@@ -71,6 +73,7 @@ Engine::Engine(QString path, bool offline, QObject *parent, PlaybackConnection *
     connect(&app->music, &MusicLibrary::playbackInvalidated, this, &Engine::refreshPlayback);
     connect(&app->hud, &NativeHud::localImportRequested, this, &Engine::localImportRequested);
     connect(&app->hud, &NativeHud::pluginImportRequested, this, &Engine::pluginImportRequested);
+    connect(&app->hud, &NativeHud::lxScriptImportRequested, this, &Engine::lxScriptImportRequested);
     connect(&app->hud, &NativeHud::mvRequested, this, &Engine::mvRequested);
 #ifdef Q_OS_DARWIN
     renderConfiguration.initialize([this](const QString &key) { return host.preference(key); });
@@ -1630,4 +1633,51 @@ void Engine::importPluginFolder(QUrl url) {
     app->hud.pluginManagerMessage = error.isEmpty() ? QStringLiteral("插件已导入") : error;
     host.invalidate();
     wake();
+}
+
+// 洛雪自定义源：读本地 .js 全文，逐个调 /lx/import（后导入的自动成为当前源）。
+// 串行导入：插件的导入是“读 state.json → 写文件 → 写 state.json”，并行会互相覆盖。
+void Engine::importLxScript(QList<QUrl> urls) {
+    QStringList scripts;
+    for (const auto &url : urls) {
+        if (!url.isLocalFile()) {
+            continue;
+        }
+        QFile file(url.toLocalFile());
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            continue;
+        }
+        scripts.append(QString::fromUtf8(file.readAll()));
+    }
+    if (scripts.isEmpty()) {
+        return;
+    }
+    auto remaining = std::make_shared<QStringList>(scripts);
+    auto importNext = std::make_shared<std::function<void()>>();
+    *importNext = [this, remaining, importNext]() {
+        if (remaining->isEmpty()) {
+            app->hud.action(QStringLiteral("lx:refresh"));
+            wake();
+            return;
+        }
+        const auto script = remaining->takeFirst();
+        const QPointer<Engine> owner(this);
+        host.requestJson("/lx/import", {{"script", script}},
+                         [owner, remaining, importNext](QJsonObject response, QString error) {
+                             if (!owner) {
+                                 return;
+                             }
+                             if (!error.isEmpty()) {
+                                 owner->app->hud.lxStatusMessage = error;
+                             } else {
+                                 const auto body = response["body"].toObject();
+                                 owner->app->hud.lxStatusMessage =
+                                     QStringLiteral("已导入 ") +
+                                     body["imported"].toObject()["name"].toString() +
+                                     QStringLiteral("，已切换为当前源");
+                             }
+                             (*importNext)();
+                         });
+    };
+    (*importNext)();
 }

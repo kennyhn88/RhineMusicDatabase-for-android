@@ -53,6 +53,12 @@ class ProviderRegistry {
     QJsonObject runtimeConfig(const QString &id) const;
     QJsonObject externalPlayback(const QString &id) const;
     QJsonObject mediaPolicy(const QString &id) const;
+    // 运行期播放白名单：用户导入的自定义源脚本可能把播放地址解析到 manifest
+    // 编包时写死的 hosts 之外的域名上；导入/切换时把脚本里扫出的 host 合并进来，
+    // 播放器（AudioPlayer::allowsMediaEndpoint）下次校验即生效。只影响内存，
+    // 重启后由应用在切到该平台时从 /lx/status 重新合并；不写磁盘、不改 manifest。
+    void addRuntimePlaybackHosts(const QString &id, const QStringList &hosts);
+    QStringList runtimePlaybackHosts(const QString &id) const;
     QJsonArray variants(const QString &id) const;
     QString variantPreference(const QString &id) const;
     int diagnosticsOrdinal(const QString &id, int fallback = 0) const;
@@ -68,6 +74,7 @@ class ProviderRegistry {
                     const QString &sessionLabel, int order);
     QHash<QString, QJsonObject> m_descriptors;
     QHash<QString, QJsonObject> m_manifests;
+    QHash<QString, QStringList> m_runtimeHosts;
     QHash<QString, QString> m_legacy;
     QHash<QString, QString> m_prefixes;
     QSet<QString> m_disabled;

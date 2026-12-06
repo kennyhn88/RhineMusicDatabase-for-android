@@ -313,6 +313,9 @@ QJsonObject NativeHud::sourceState() const {
             {"sortLoading", m_sortRequest.has_value()},
             {"mode", frame["mode"]},
             {"viewer", frame["viewer"]},
+            // 洛雪播放临时诊断（队列页末尾展开；稳定后可删）。
+            {"lxDiagnosticsVisible", lxDiagnosticsVisible},
+            {"lxDiagnostics", QJsonArray::fromStringList(lxDiagnosticsLines)},
             {"status", m_music->status}};
 }
 

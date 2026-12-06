@@ -10,6 +10,7 @@ class MusicLibrary;
 namespace SettingsSchema {
 enum class SectionId {
     Provider,
+    LxSource,
     Audio,
     Playback,
     Archive,

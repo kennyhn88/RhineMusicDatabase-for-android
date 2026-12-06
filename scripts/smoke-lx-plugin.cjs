@@ -66,14 +66,16 @@ async function main() {
         console.log('ok - 该曲无歌词（返回 null，符合契约）');
     }
 
-    // 4. 无脚本时播放明确报错
-    let noScriptError = null;
-    try {
-        await api.dispatchNative('playback', [first, '320k', false]);
-    } catch (error) {
-        noScriptError = error;
-    }
-    check(noScriptError && /未导入洛雪自定义源脚本/.test(noScriptError.message), '无脚本时 playback 报“未导入自定义源脚本”');
+    // 4. 随包脚本（星海）直接解析播放：未导入任何脚本时 loadRuntime 回退到
+    //    user-api.js，playback 应返回真实播放地址（此前“无脚本报未导入”的
+    //    断言已过时，随包脚本存在即有脚本；无脚本路径由离线测试覆盖）。
+    const bundledPlayback = await api.dispatchNative('playback', [first, '320k', false]);
+    assertValid('playback', bundledPlayback);
+    check(
+        /^https?:\/\//.test(bundledPlayback.url),
+        '随包星海解析出播放地址：' + bundledPlayback.url,
+    );
+    console.log('   解析 host：' + new URL(bundledPlayback.url).hostname);
 
     // 5. 导入示例脚本 → 初始化 → 解析播放
     const example = fs.readFileSync(path.join(pluginDir, 'user-api.example.js'), 'utf8');

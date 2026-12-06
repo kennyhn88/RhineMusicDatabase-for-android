@@ -20,6 +20,7 @@ QString modalTitle(const QString &modal, const MusicLibrary &music) {
                                                 {"playlist-picker", "PLAYLIST DIRECTORY"},
                                                 {"plugins", "PLUGIN MANAGER"},
                                                 {"plugin-detail", "PLUGIN DETAIL"},
+                                                {"lx-source", "CUSTOM SOURCE"},
                                                 {"confirm", "CONFIRM DELETE"}};
     if (modal == "local") {
         return "LOCAL MUSIC LIBRARY";
@@ -43,6 +44,7 @@ QString modalSubtitle(const QString &modal, const MusicLibrary &music) {
                                                    {"playlist-picker", "添加到我的歌单"},
                                                    {"plugins", "插件市场 / 下载与启用"},
                                                    {"plugin-detail", "插件详情 / 版本与能力"},
+                                                   {"lx-source", "自定义源 / 导入 .js、切换与删除"},
                                                    {"confirm", "删除确认"}};
     if (modal == "local") {
         return "文件夹管理 / 导入与索引";
@@ -200,6 +202,8 @@ void NativeHud::modalDraw(double width) {
         category = "AUDIO SPECIFICATION";
     } else if (modal == "plugins" || modal == "plugin-detail") {
         category = "PLUGIN MANAGEMENT";
+    } else if (modal == "lx-source") {
+        category = "CUSTOM SOURCE";
     }
     const bool pluginPage = modal == "plugins" || modal == "plugin-detail";
     text("RHINE LAB / MUSIC DATABASE / " + category, x + 53, y + 37,
@@ -235,6 +239,8 @@ void NativeHud::modalBody(double x, double y, double usable) {
         pluginsPanel(x, y, usable);
     } else if (modal == "plugin-detail") {
         pluginDetailPanel(x, y, usable);
+    } else if (modal == "lx-source") {
+        lxSourcePanel(x, y, usable);
     } else if (modal == "confirm") {
         limited(confirmTitle, x + 53, y + 260, 24, usable - 106, "demibold");
         const auto message =
@@ -684,6 +690,90 @@ void NativeHud::pluginDetailPanel(double x, double y, double width) {
     }
     if (!pluginManagerMessage.isEmpty()) {
         text(fit(pluginManagerMessage, 13, usable), left, y + 730, 13, "regular");
+    }
+}
+
+/** 洛雪自定义源管理（设置 → 自定义源 → 管理）：对照桌面版 UserApiModal。 */
+/* 同一份调用在桌面端直接绘制，在移动端经 m_contentSink 变成按钮/输入框/文字列表。 */
+/* 桌面端列表只画前 4 行（弹窗定高 836）；移动端由响应式布局滚动显示全部。 */
+void NativeHud::lxSourcePanel(double x, double y, double width) {
+    const auto left = x + 53;
+    const auto usable = width - 106;
+    auto muted = ink();
+    muted[3] = dark ? 0.7 : 0.62;
+    const auto scripts = lxStatus["scripts"].toArray();
+    const auto activeId = lxStatus["activeId"].toString();
+    const auto inited = lxStatus["inited"].toBool();
+    const auto name = lxStatus["scriptName"].toString();
+    const auto version = lxStatus["scriptVersion"].toString();
+
+    QString state;
+    if (lxStatus.isEmpty()) {
+        state = QStringLiteral("正在读取自定义源状态…");
+    } else if (inited) {
+        state = QStringLiteral("当前源：") + name + (version.isEmpty() ? QString() : " v" + version) +
+                QStringLiteral(" · 已初始化");
+    } else if (!lxStatus["initError"].toString().isEmpty()) {
+        state = QStringLiteral("脚本未初始化：") + lxStatus["initError"].toString();
+    } else {
+        state = QStringLiteral("未导入自定义源脚本（随包星海不可用）");
+    }
+    text(fit(state, 15, usable, "demibold"), left, y + 196, 15, "demibold");
+    if (!lxStatusMessage.isEmpty()) {
+        text(fit(lxStatusMessage, 13, usable), left, y + 224, 13, "regular", 0, muted);
+    }
+
+    // 在线导入输入框（移动端经 Overlay 输入层显示；桌面端与登录面板同一组固定位置）。
+    if (m_contentSink) {
+        m_contentSink->field("account", "粘贴 .js 地址（http/https）");
+        m_contentSink->field("submit", "在线导入");
+    }
+    text(QStringLiteral("在线导入：粘贴 .js 地址（http/https），按回车导入"), left, y + 278, 14);
+    text(QStringLiteral("导入后自动切换为当前源；最多 20 个；重复脚本会被拒绝。"), left, y + 470, 12, "regular", 0,
+         muted);
+    button(QStringLiteral("导入本地 .js 文件"), left, y + 500, 220, 44, "lx:import-local", 14);
+    button(QStringLiteral("刷新状态"), left + 236, y + 500, 130, 44, "lx:refresh", 14);
+
+    text(QStringLiteral("已导入的源 / IMPORTED（%1）").arg(scripts.size()), left, y + 566, 15, "demibold");
+    if (scripts.isEmpty()) {
+        text(QStringLiteral("尚未导入自定义源脚本；当前用随包星海。"), left, y + 600, 14, "regular", 0, muted);
+        return;
+    }
+    const auto desktopCap = scripts.size() > 4 ? 3 : 4;
+    const auto rows = m_contentSink ? scripts.size() : std::min<int>(scripts.size(), desktopCap);
+    for (int index = 0; index < rows; ++index) {
+        const auto entry = scripts.at(index).toObject();
+        const auto id = entry["id"].toString();
+        const auto isActive = id == activeId;
+        const auto rowTop = y + 600 + index * 58;
+        const auto title = entry["name"].toString(id) +
+                           (entry["version"].toString().isEmpty()
+                                ? QString()
+                                : " v" + entry["version"].toString()) +
+                           (isActive ? QStringLiteral(" · 当前源") : QString());
+        text(fit(title, 15, usable - 210, "demibold"), left, rowTop, 15, "demibold");
+        const auto hosts = entry["hosts"].toArray();
+        QStringList hostNames;
+        for (const auto &host : hosts) {
+            hostNames.append(host.toString());
+        }
+        const auto meta = (entry["author"].toString().isEmpty()
+                               ? QString()
+                               : entry["author"].toString() + " · ") +
+                          (hostNames.isEmpty() ? QStringLiteral("未扫到播放域名")
+                                               : QStringLiteral("播放域名：") + hostNames.join(", ")) +
+                          (isActive ? QString() : QStringLiteral("（切换后合并进白名单）"));
+        text(fit(meta, 12, usable - 210), left, rowTop + 24, 12, "regular", 0, muted);
+        const auto deleteRect = QRectF(left + usable - 96, rowTop, 96, 36);
+        if (!isActive) {
+            button(QStringLiteral("切换"), left + usable - 204, rowTop, 96, 36, "lx:activate:" + id, 13);
+        }
+        button(QStringLiteral("删除"), deleteRect.left(), deleteRect.top(), deleteRect.width(),
+               deleteRect.height(), "lx:remove:" + id, 13);
+    }
+    if (!m_contentSink && scripts.size() > rows) {
+        text(QStringLiteral("共 %1 个，仅显示前 %2 个。").arg(scripts.size()).arg(rows), left,
+             y + 600 + rows * 58, 12, "regular", 0, muted);
     }
 }
 

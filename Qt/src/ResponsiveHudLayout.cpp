@@ -99,8 +99,8 @@ void ResponsiveHudLayout::arrange(QJsonArray &commands, QJsonArray &hits, const 
                                                   : 110);
     const bool terminalPage = modal == "discover" || modal == "search" || modal == "settings";
 
-    const bool paperPage =
-        terminalPage || modal == "provider" || modal == "plugins" || modal == "plugin-detail";
+    const bool paperPage = terminalPage || modal == "provider" || modal == "plugins" ||
+                           modal == "plugin-detail" || modal == "lx-source";
     c.fields["sceneOccluded"] =
         (paperPage || lyric || comments || modal == "player") && !source["viewer"].toBool();
     if (paperPage || lyric || comments || !hud) {
@@ -117,6 +117,7 @@ void ResponsiveHudLayout::arrange(QJsonArray &commands, QJsonArray &hits, const 
                     : modal == "provider"      ? "音乐平台"
                     : modal == "plugins"       ? "插件管理"
                     : modal == "plugin-detail" ? "插件详情"
+                    : modal == "lx-source"     ? "自定义源"
                     : lyric                    ? "歌词"
                     : comments                 ? "歌曲评论"
                     : m_song                   ? "歌曲档案"
@@ -193,7 +194,7 @@ void ResponsiveHudLayout::arrange(QJsonArray &commands, QJsonArray &hits, const 
             c.text("COMMENT ARCHIVE / 评论档案", 20, 126, 8, 353, "regular", c.muted);
         }
     }
-    if (modal == "provider" || modal == "plugins" || modal == "plugin-detail") {
+    if (modal == "provider" || modal == "plugins" || modal == "plugin-detail" || modal == "lx-source") {
         const QString backTarget = modal == "plugin-detail" ? QStringLiteral("plugins")
                                  : modal == "plugins"     ? QStringLiteral("provider")
                                                           : QStringLiteral("settings");

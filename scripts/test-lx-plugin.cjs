@@ -150,6 +150,17 @@ test('未初始化的脚本（不调 inited）会超时失败，不会无限挂�
 test('插件入口：无脚本时 playback 明确报未导入，capabilities 通过模型校验', async (t) => {
     const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    // 随包脚本（user-api.js）存在时 loadRuntime 会回退到它，“无脚本”就测不到；
+    // 本用例把它临时移开，测完恢复。注意本用例必须排在任何会触发
+    // loadRuntime 缓存随包脚本的用例之前（本文件里只有它与后置的导入用例用
+    // plugin.create，后置用例都带自己的导入脚本，不会缓存随包脚本）。
+    const bundled = path.join(pluginDir, 'user-api.js');
+    const backup = bundled + '.test-bak';
+    const hadBundled = fs.existsSync(bundled);
+    if (hadBundled) fs.renameSync(bundled, backup);
+    t.after(() => {
+        if (hadBundled && fs.existsSync(backup)) fs.renameSync(backup, bundled);
+    });
     const api = plugin.create(hostWithDataDir(tmp));
     const capabilities = await api.dispatchNative('capabilities', []);
     assertValid('capabilities', capabilities);
@@ -162,4 +173,119 @@ test('插件入口：无脚本时 playback 明确报未导入，capabilities 通
     const status = await api.dispatchRoute('/lx/status', {});
     assert.equal(status.inited, false);
     assert.deepEqual(status.scripts, []);
+});
+
+test('脚本 host 提取与白名单判定，与 Qt allowsMediaEndpoint 规则一致', () => {
+    const xinghai = fs.readFileSync(path.join(pluginDir, 'user-api.js'), 'utf8');
+    const hosts = plugin._test.extractScriptHosts(xinghai);
+    // 星海三域名回退（裸域名常量拼 URL）+ ChKSz/GD 的 API 域名。
+    for (const expected of ['yy1.zddyr.top', 'zrcdy.dpdns.org', 'yy.zddyr.top', 'zddyr.top',
+        'gc.kxwa.top', 'api.chksz.com', 'music-api.gdstudio.xyz']) {
+        assert.ok(hosts.includes(expected), expected + ' 缺失，实际：' + hosts.join(','));
+    }
+    assert.equal(plugin._test.hostAllowed('https://yy1.zddyr.top/lx/api/kwplay.php?mid=1'), true);
+    assert.equal(plugin._test.hostAllowed('https://zrcdy.dpdns.org/lx/x.js'), true);
+    assert.equal(plugin._test.hostAllowed('https://sub.kuwo.cn/x.mp3'), true);
+    assert.equal(plugin._test.hostAllowed('http://kuwo.cn/x.mp3'), true);
+    assert.equal(plugin._test.hostAllowed('https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3'), false);
+    assert.equal(plugin._test.hostAllowed('https://example.com/test.mp3'), false);
+    assert.equal(plugin._test.hostAllowed('not a url'), false);
+});
+
+test('/lx/import：重复内容报 409，20 个上限，导入后自动激活并返回 hosts', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const api = plugin.create(hostWithDataDir(tmp));
+    const first = await api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT });
+    assert.equal(first.inited, true);
+    assert.equal(first.imported.name, '洛雪示例源（仅供测试）');
+    // 示例脚本头注释里的 @homepage 与解析地址都在 hosts 里。
+    assert.deepEqual(first.hosts, ['github.com', 'www.soundhelix.com']);
+    await assert.rejects(api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT }), /该自定义源脚本已导入/);
+    // 20 个上限：再导 19 个名字不同的脚本（共 20 个），第 21 个拒绝。
+    for (let i = 0; i < 19; i++) {
+        const variant = EXAMPLE_SCRIPT.replace('洛雪示例源（仅供测试）', `测试源 ${i}`);
+        await api.dispatchRoute('/lx/import', { script: variant });
+    }
+    const status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.scripts.length, 20);
+    assert.equal(status.maxScripts, 20);
+    await assert.rejects(
+        api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT.replace('洛雪示例源（仅供测试）', '第二十一个') }),
+        /最多导入 20 个/,
+    );
+});
+
+test('/lx/importUrl：跟随重定向、解 gzip；非 http(s) 与 404 拒绝', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const gzipped = zlib.gzipSync(Buffer.from(EXAMPLE_SCRIPT, 'utf8'));
+    const server = http.createServer((request, response) => {
+        if (request.url === '/redir') {
+            response.writeHead(302, { Location: '/script.js' });
+            response.end();
+            return;
+        }
+        if (request.url === '/script.js') {
+            response.setHeader('Content-Type', 'application/javascript');
+            response.setHeader('Content-Encoding', 'gzip');
+            response.end(gzipped);
+            return;
+        }
+        response.statusCode = 404;
+        response.end('nope');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const port = server.address().port;
+    const api = plugin.create(hostWithDataDir(tmp));
+    const imported = await api.dispatchRoute('/lx/importUrl', { url: `http://127.0.0.1:${port}/redir` });
+    assert.equal(imported.imported.name, '洛雪示例源（仅供测试）');
+    assert.equal(imported.inited, true);
+    await assert.rejects(api.dispatchRoute('/lx/importUrl', { url: 'ftp://example.com/x.js' }), /http\(s\)/);
+    await assert.rejects(
+        api.dispatchRoute('/lx/importUrl', { url: `http://127.0.0.1:${port}/missing.js` }),
+        /HTTP 404/,
+    );
+});
+
+test('/lx/activate、/lx/remove 与 /lx/status：切换、删除、lastResolve 记录', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const api = plugin.create(hostWithDataDir(tmp));
+    const a = await api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT });
+    const bScript = EXAMPLE_SCRIPT.replace('洛雪示例源（仅供测试）', '第二个源');
+    const b = await api.dispatchRoute('/lx/import', { script: bScript });
+    // 刚导入的 B 是当前源；切回 A。
+    let status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.activeId, b.imported.id);
+    const activated = await api.dispatchRoute('/lx/activate', { id: a.imported.id });
+    assert.equal(activated.activeId, a.imported.id);
+    assert.deepEqual(activated.hosts, ['github.com', 'www.soundhelix.com']);
+    // 示例脚本解析返回固定测试地址：playback 成功，lastResolve 记录 host 与白名单判定。
+    const playback = await api.dispatchNative('playback', [
+        { id: 'kw_118990', title: '发如雪', artist: '周杰伦', extensions: { lxSource: 'kw', songmid: '118990' } },
+        '320k',
+        false,
+    ]);
+    assert.equal(playback.url, 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3');
+    status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.lastResolve.ok, true);
+    assert.equal(status.lastResolve.title, '发如雪');
+    assert.equal(status.lastResolve.quality, '320k');
+    assert.equal(status.lastResolve.host, 'www.soundhelix.com');
+    assert.equal(status.lastResolve.hostAllowed, false);
+    assert.equal(status.lastResolve.url, undefined);
+    assert.ok(status.playbackHosts.includes('zddyr.top'));
+    assert.deepEqual(status.hosts, ['github.com', 'www.soundhelix.com']);
+    // 删除当前源 A：activeId 清空，回退到剩余脚本 B；再删 B，列表为空。
+    await api.dispatchRoute('/lx/remove', { id: a.imported.id });
+    status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.activeId, null);
+    assert.equal(status.scripts.length, 1);
+    assert.equal(status.scripts[0].id, b.imported.id);
+    await api.dispatchRoute('/lx/remove', { id: b.imported.id });
+    status = await api.dispatchRoute('/lx/status', {});
+    assert.deepEqual(status.scripts, []);
+    assert.equal(status.bundled, true);
 });

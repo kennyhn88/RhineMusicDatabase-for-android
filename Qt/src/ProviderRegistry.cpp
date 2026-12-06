@@ -90,6 +90,7 @@ void ProviderRegistry::load(const QString &root, const QString &userRoot, const 
     }
     m_descriptors.clear();
     m_manifests.clear();
+    m_runtimeHosts.clear();
     m_legacy.clear();
     m_prefixes.clear();
     m_disabled.clear();
@@ -339,8 +340,34 @@ QJsonObject ProviderRegistry::externalPlayback(const QString &id) const {
 
 QJsonObject ProviderRegistry::mediaPolicy(const QString &id) const {
     const auto manifest = m_manifests.value(id);
-    return manifest["media"].isObject() ? manifest["media"].toObject()
-                                         : m_descriptors.value(id)["media"].toObject();
+    auto media = manifest["media"].isObject() ? manifest["media"].toObject()
+                                              : m_descriptors.value(id)["media"].toObject();
+    // 运行期合并用户导入脚本的播放域名（见 addRuntimePlaybackHosts）。
+    const auto extra = m_runtimeHosts.value(id);
+    if (!extra.isEmpty()) {
+        auto hosts = media["hosts"].toArray();
+        for (const auto &host : extra) {
+            if (!hosts.contains(host)) {
+                hosts.append(host);
+            }
+        }
+        media["hosts"] = hosts;
+    }
+    return media;
+}
+
+void ProviderRegistry::addRuntimePlaybackHosts(const QString &id, const QStringList &hosts) {
+    auto &current = m_runtimeHosts[id];
+    for (const auto &host : hosts) {
+        const auto clean = host.trimmed().toLower();
+        if (!clean.isEmpty() && !current.contains(clean)) {
+            current.append(clean);
+        }
+    }
+}
+
+QStringList ProviderRegistry::runtimePlaybackHosts(const QString &id) const {
+    return m_runtimeHosts.value(id);
 }
 
 QJsonArray ProviderRegistry::variants(const QString &id) const {

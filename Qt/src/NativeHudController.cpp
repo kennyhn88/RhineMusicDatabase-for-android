@@ -134,6 +134,14 @@ void NativeHud::openModal(QString kind) {
         // 首次绘制前也先测量内容高度，会话恢复才能按真实上限钳制滚动位置。
         refreshSettingsLayout();
         refreshStorageUsage();
+        refreshLxStatus();
+    }
+    if (kind == "lx-source") {
+        refreshLxStatus();
+    }
+    if (kind == "player" && m_music->provider == "lx") {
+        // 播之前先把当前源的播放域名合并进运行期白名单（见 lxApplyHosts）。
+        refreshLxStatus();
     }
     if (kind == "desktop-lyrics") {
         // 进入页面时重新读取偏好，页面内的修改随后走独立动作。
@@ -216,6 +224,10 @@ void NativeHud::form(QJsonObject fields) {
                 owner->closeModal();
             }
         });
+    }
+    if (modal == "lx-source" && fields["name"].isString()) {
+        // Engine::submitForm 把非登录弹窗的输入统一包成 {name}，这里就是 js 地址。
+        lxImportFromUrl(fields["name"].toString());
     }
 }
 
@@ -435,6 +447,225 @@ void NativeHud::playerAction(const QStringList &parts) {
 }
 
 /** 动作字符串保持原有输入协议，控制器直接更新原生音乐状态和场景。 */
+/** 洛雪自定义源：经 Host::requestJson 调插件路由（与 LyricsController 的 /local/lyrics 同路）。 */
+void NativeHud::refreshLxStatus() {
+    if (!ProviderRegistry::instance().contains("lx")) {
+        return;
+    }
+    const QPointer<NativeHud> owner(this);
+    const QPointer<Host> host(m_host);
+    m_host->requestJson("/lx/status", {}, [owner, host](QJsonObject response, QString error) {
+        if (!owner || !host) {
+            return;
+        }
+        if (!error.isEmpty()) {
+            owner->lxStatusMessage = error;
+            host->invalidate();
+            return;
+        }
+        const auto body = response["body"].toObject();
+        owner->lxStatus = body;
+        owner->lxApplyHosts(body);
+        host->invalidate();
+    });
+}
+
+// 把脚本的播放域名合并进运行期白名单（ProviderRegistry::addRuntimePlaybackHosts）。
+// 桌面版没有这道白名单（播放器直接播脚本返回的地址）；手机端 Qt 有
+// allowsMediaEndpoint 校验，不同源涉及不同域名，静态 manifest 兜不住，所以
+// 导入/切换/读状态时都要合并；下次播放校验即生效。只影响内存，重启后由
+// 打开设置/管理/播放页或切平台时从 /lx/status 重新合并。
+void NativeHud::lxApplyHosts(const QJsonObject &result) {
+    const auto hosts = result["hosts"].toArray();
+    QStringList values;
+    for (const auto &host : hosts) {
+        if (host.isString() && !host.toString().isEmpty()) {
+            values.append(host.toString());
+        }
+    }
+    if (!values.isEmpty()) {
+        ProviderRegistry::instance().addRuntimePlaybackHosts("lx", values);
+    }
+}
+
+void NativeHud::lxImportFromUrl(const QString &url) {
+    const auto trimmed = url.trimmed();
+    if (trimmed.isEmpty()) {
+        lxStatusMessage = QStringLiteral("请先粘贴 js 地址");
+        m_host->invalidate();
+        return;
+    }
+    const QPointer<NativeHud> owner(this);
+    const QPointer<Host> host(m_host);
+    lxStatusMessage = QStringLiteral("正在下载脚本…");
+    m_host->invalidate();
+    m_host->requestJson("/lx/importUrl", {{"url", trimmed}},
+                        [owner, host](QJsonObject response, QString error) {
+                            if (!owner || !host) {
+                                return;
+                            }
+                            if (!error.isEmpty()) {
+                                owner->lxStatusMessage = error;
+                                host->invalidate();
+                                return;
+                            }
+                            const auto body = response["body"].toObject();
+                            owner->lxStatusMessage =
+                                QStringLiteral("已导入 ") +
+                                body["imported"].toObject()["name"].toString() + QStringLiteral("，已切换为当前源");
+                            owner->lxApplyHosts(body);
+                            owner->refreshLxStatus();
+                        });
+}
+
+// 按 Qt 的 allowsMediaEndpoint 同规则，判定某播放地址是否在 lx 的生效白名单内
+//（manifest hosts + 运行期合并的导入脚本 hosts）。诊断面板用这一项，不用插件
+// 侧只按 manifest 算的结果——插件看不到运行期合并，判不准。
+bool NativeHud::lxHostAllowed(const QString &url) const {
+    const auto host = QUrl(url).host().toLower();
+    if (host.isEmpty()) {
+        return false;
+    }
+    const auto policy = ProviderRegistry::instance().mediaPolicy("lx");
+    for (const auto &value : policy["hosts"].toArray()) {
+        const auto pattern = value.toString();
+        if (pattern == host || (pattern.startsWith("*.") && host.endsWith(pattern.mid(1)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 刷新诊断面板：当前源状态 + 对当前曲目实测一次 /lx/resolve。
+// 行文本由 lxDiagnosticsText() 拼好，桌面端画在播放页、移动端经 sourceState 交给队列页。
+void NativeHud::lxRefreshDiagnostics() {
+    lxDiagnosticsLines.clear();
+    if (!ProviderRegistry::instance().contains("lx")) {
+        lxDiagnosticsLines.append(QStringLiteral("洛雪插件未加载"));
+        m_host->invalidate();
+        return;
+    }
+    const QPointer<NativeHud> owner(this);
+    const QPointer<Host> host(m_host);
+    m_host->requestJson("/lx/status", {}, [owner, host](QJsonObject response, QString error) {
+        if (!owner || !host) {
+            return;
+        }
+        if (!error.isEmpty()) {
+            owner->lxStatusMessage = error;
+            owner->lxDiagnosticsLines = owner->lxDiagnosticsText();
+            host->invalidate();
+            return;
+        }
+        const auto body = response["body"].toObject();
+        owner->lxStatus = body;
+        owner->lxApplyHosts(body);
+        const auto current = owner->m_music->player.current;
+        if (current.isEmpty()) {
+            owner->lxDiagnosticsLines = owner->lxDiagnosticsText();
+            host->invalidate();
+            return;
+        }
+        // 对当前曲目实测一次解析（与播放走同一条 /lx/resolve），不要只写静态文字。
+        const auto extensions = current["extensions"].toObject();
+        QJsonObject musicInfo{
+            {"name", current["title"]},
+            {"singer", current["artist"]},
+            {"albumName", current["album"]},
+            {"songmid", extensions["songmid"]},
+            {"source", extensions["lxSource"].toString("kw")},
+            {"interval", extensions["interval"]},
+            {"img", current["cover"]},
+        };
+        owner->m_host->requestJson("/lx/resolve",
+                                   {{"source", musicInfo["source"]},
+                                    {"action", "musicUrl"},
+                                    {"musicInfo", musicInfo},
+                                    {"type", owner->m_music->player.quality}},
+                                   [owner, host](QJsonObject resolveResponse, QString resolveError) {
+                                       Q_UNUSED(resolveResponse);
+                                       if (!owner || !host) {
+                                           return;
+                                       }
+                                       if (!resolveError.isEmpty()) {
+                                           owner->lxStatusMessage = resolveError;
+                                       }
+                                       // resolve 刚写了 lastResolve，再取一次状态，行文本才是最新的。
+                                       owner->m_host->requestJson(
+                                           "/lx/status", {},
+                                           [owner, host](QJsonObject fresh, QString freshError) {
+                                               if (!owner || !host) {
+                                                   return;
+                                               }
+                                               if (freshError.isEmpty()) {
+                                                   owner->lxStatus = fresh["body"].toObject();
+                                                   owner->lxApplyHosts(owner->lxStatus);
+                                               }
+                                               owner->lxDiagnosticsLines = owner->lxDiagnosticsText();
+                                               host->invalidate();
+                                           });
+                                   });
+    });
+}
+
+QStringList NativeHud::lxDiagnosticsText() const {
+    QStringList lines;
+    lines.append(QStringLiteral("【临时诊断】洛雪播放排障（稳定后可删）"));
+    const auto &player = m_music->player;
+    lines.append(QStringLiteral("当前曲目：") +
+                 (player.current.isEmpty()
+                      ? QStringLiteral("无")
+                      : player.current["title"].toString() + " - " + player.current["artist"].toString()));
+    lines.append(QStringLiteral("播放器状态：") + player.status +
+                 (player.failed ? QStringLiteral("（失败）") : QString()) +
+                 QStringLiteral(" · 位置 %1 / %2")
+                     .arg(player.state["position"].toDouble())
+                     .arg(player.state["duration"].toDouble()));
+    if (lxStatus.isEmpty()) {
+        lines.append(QStringLiteral("源状态：未读取（打开管理页刷新）"));
+        return lines;
+    }
+    const auto name = lxStatus["scriptName"].toString();
+    const auto version = lxStatus["scriptVersion"].toString();
+    lines.append(QStringLiteral("当前源：") + name + (version.isEmpty() ? QString() : " v" + version) +
+                 (lxStatus["inited"].toBool() ? QStringLiteral(" · 已初始化")
+                                              : QStringLiteral(" · 未初始化")) +
+                 (lxStatus["initError"].toString().isEmpty()
+                      ? QString()
+                      : "：" + lxStatus["initError"].toString()));
+    lines.append(QStringLiteral("已导入：%1 个（上限 %2）")
+                     .arg(lxStatus["scripts"].toArray().size())
+                     .arg(lxStatus["maxScripts"].toInt(20)));
+    const auto last = lxStatus["lastResolve"].toObject();
+    if (last.isEmpty()) {
+        lines.append(QStringLiteral("最近解析：无（还没播过或解析过）"));
+    } else {
+        lines.append(QStringLiteral("最近解析：%1 - %2（%3，%4ms）%5")
+                         .arg(last["title"].toString(), last["artist"].toString(), last["quality"].toString())
+                         .arg(last["ms"].toInt())
+                         .arg(last["ok"].toBool() ? QStringLiteral("成功") : QStringLiteral("失败")));
+        if (!last["host"].toString().isEmpty()) {
+            lines.append(QStringLiteral("解析出 host：%1（在白名单内：%2）")
+                             .arg(last["host"].toString())
+                             .arg(lxHostAllowed("https://" + last["host"].toString() + "/") ? "是" : "否"));
+        }
+        if (!last["error"].toString().isEmpty()) {
+            lines.append(QStringLiteral("解析错误：") + last["error"].toString());
+        }
+    }
+    const auto hosts = lxStatus["hosts"].toArray();
+    QStringList hostNames;
+    for (const auto &host : hosts) {
+        hostNames.append(host.toString());
+    }
+    lines.append(QStringLiteral("当前源播放域名：") +
+                 (hostNames.isEmpty() ? QStringLiteral("未扫到") : hostNames.join(", ")));
+    if (!lxStatusMessage.isEmpty()) {
+        lines.append(QStringLiteral("提示：") + lxStatusMessage);
+    }
+    return lines;
+}
+
 void NativeHud::action(QString value) {
     if (m_responsive.compact() && value.startsWith("mobile:play-collection:")) {
         const auto json =
@@ -763,6 +994,69 @@ void NativeHud::action(QString value) {
         emit pluginImportRequested();
         return;
     }
+    // 洛雪自定义源管理（设置 → 自定义源 → 管理弹窗）。
+    if (value == "lx:manage") {
+        refreshLxStatus();
+        openModal("lx-source");
+        return;
+    }
+    if (value == "lx:refresh") {
+        refreshLxStatus();
+        return;
+    }
+    if (value == "lx:import-local") {
+        emit lxScriptImportRequested();
+        return;
+    }
+    if (value.startsWith("lx:activate:")) {
+        const auto id = value.mid(QString("lx:activate:").size());
+        const QPointer<NativeHud> owner(this);
+        const QPointer<Host> host(m_host);
+        m_host->requestJson("/lx/activate", {{"id", id}},
+                            [owner, host](QJsonObject response, QString error) {
+                                if (!owner || !host) {
+                                    return;
+                                }
+                                if (!error.isEmpty()) {
+                                    owner->lxStatusMessage = error;
+                                } else {
+                                    const auto body = response["body"].toObject();
+                                    owner->lxStatusMessage = QStringLiteral("已切换自定义源");
+                                    owner->lxApplyHosts(body);
+                                }
+                                owner->refreshLxStatus();
+                            });
+        return;
+    }
+    if (value.startsWith("lx:remove:")) {
+        const auto id = value.mid(QString("lx:remove:").size());
+        const QPointer<NativeHud> owner(this);
+        const QPointer<Host> host(m_host);
+        m_host->requestJson("/lx/remove", {{"id", id}},
+                            [owner, host](QJsonObject response, QString error) {
+                                if (!owner || !host) {
+                                    return;
+                                }
+                                if (!error.isEmpty()) {
+                                    owner->lxStatusMessage = error;
+                                } else {
+                                    const auto body = response["body"].toObject();
+                                    owner->lxStatusMessage = QStringLiteral("已删除自定义源");
+                                    owner->lxApplyHosts(body);
+                                }
+                                owner->refreshLxStatus();
+                            });
+        return;
+    }
+    if (value == "lx:diagnose") {
+        lxDiagnosticsVisible = !lxDiagnosticsVisible;
+        if (lxDiagnosticsVisible) {
+            lxRefreshDiagnostics();
+        } else {
+            m_host->invalidate();
+        }
+        return;
+    }
     if (value.startsWith("plugin:market:")) {
         const auto error = m_host->installMarketplacePlugin(value.mid(QString("plugin:market:").size()));
         pluginManagerMessage = error;
@@ -839,6 +1133,10 @@ void NativeHud::action(QString value) {
             resetResultViews();
             trackOffset = 0;
             music.switchProvider(provider);
+            if (provider == "lx") {
+                // 切到洛雪源时把当前源的播放域名合并进运行期白名单。
+                refreshLxStatus();
+            }
         }
         return;
     }

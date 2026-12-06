@@ -39,6 +39,18 @@ Item {
         title: "导入插件文件夹"
         onAccepted: backend.importPluginFolder(selectedFolder)
     }
+    FileDialog {
+        id: lxScriptFileDialog
+        objectName: "lxScriptFileDialog"
+        Binding on parentWindow {
+            when: Qt.platform.os === "windows"
+            value: dialogs.hostWindow
+        }
+        title: "导入洛雪自定义源文件"
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["洛雪自定义源 (*.js)", "所有文件 (*)"]
+        onAccepted: backend.importLxScript(selectedFiles)
+    }
     Connections {
         target: backend
         function onLocalImportRequested(folder: bool) {
@@ -50,6 +62,9 @@ Item {
         }
         function onPluginImportRequested() {
             pluginFolderDialog.open();
+        }
+        function onLxScriptImportRequested() {
+            lxScriptFileDialog.open();
         }
     }
 }

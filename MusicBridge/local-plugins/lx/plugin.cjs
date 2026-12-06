@@ -60,8 +60,11 @@ const SCRIPT_INIT_TIMEOUT_MS = 10000;
 // 星海的取链是串行的令牌（6s 超时）+ 后端（8s 超时）+ 三域名回退，
 // 慢网络下很容易超过 20 秒。60 秒是上限，国内正常网络下一般几秒就回。
 const SCRIPT_REQUEST_TIMEOUT_MS = 60000;
-const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
-const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+// 与桌面端在线导入一致：脚本上限 9,000,000 字节（桌面 UserApiOnlineImportModal 的 9_000_000）。
+const MAX_SCRIPT_BYTES = 9000000;
+const MAX_RESPONSE_BYTES = 9000000;
+// 桌面端自定义源上限 20 个（UserApiModal handleImport）。
+const MAX_SCRIPTS = 20;
 
 // LX 桌面端 preload.js 的两张白名单表，原样照搬。
 const ALL_SOURCES = ['kw', 'kg', 'tx', 'wy', 'mg', 'local'];
@@ -314,6 +317,90 @@ function parseScriptInfo(script) {
 
 function scriptId() {
     return 'user_api_' + Math.random().toString().substring(2, 5) + '_' + Date.now();
+}
+
+/* ------------------------------------------------------------------ */
+/* 播放域名：从脚本里扫出的 URL host + manifest 白名单判定。           */
+/* ------------------------------------------------------------------ */
+
+// 扫脚本全文里的 http(s) URL host（去重、排序）；用于导入时告诉界面该脚本的
+// 播放域名是否在白名单内，以及运行期把这些 host 合并进 Qt 的播放白名单。
+function extractScriptHosts(script) {
+    const hosts = new Set();
+    // 1) 完整 URL 里的 host。
+    for (const match of String(script || '').matchAll(/https?:\/\/([A-Za-z0-9.-]+)(?::\d+)?/g)) {
+        hosts.add(match[1].toLowerCase());
+    }
+    // 2) 裸域名常量：脚本常把域名拆成字符串常量再拼 URL（如星海的
+    //    primary: 'yy1.zddyr.top'、middle: 'zrcdy.dpdns.org'），只认引号里
+    //    带至少一个点、TLD 为 2–10 个字母的字符串；文件后缀（.js/.php 等）
+    //    不算域名。宁可多扫一个无害 host，也不要漏掉真正的播放域名。
+    const FILE_SUFFIX = new Set([
+        'js', 'cjs', 'mjs', 'json', 'php', 'html', 'htm', 'css', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg',
+        'mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'opus', 'mp4', 'webm', 'txt', 'md', 'lock', 'map',
+        'ts', 'tsx', 'jsx', 'vue', 'less', 'scss', 'xml', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'log',
+        'apk', 'exe', 'dll', 'so', 'zip', 'gz', 'tar', 'pdf', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'ico',
+    ]);
+    for (const match of String(script || '').matchAll(/['"`]([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)['"`]/g)) {
+        const value = match[1].toLowerCase();
+        const tld = value.split('.').pop();
+        if (/^[a-z]{2,10}$/.test(tld) && !FILE_SUFFIX.has(tld) && !/^\d+\.\d+\.\d+\.\d+$/.test(value)) {
+            hosts.add(value);
+        }
+    }
+    return [...hosts].sort();
+}
+
+let cachedManifestMedia = null;
+function manifestMedia() {
+    if (cachedManifestMedia) return cachedManifestMedia;
+    try {
+        cachedManifestMedia =
+            JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8')).media || {};
+    } catch {
+        cachedManifestMedia = {};
+    }
+    return cachedManifestMedia;
+}
+
+// 与 Qt/src/AudioPlayer.cpp allowsMediaEndpoint 完全一致的匹配规则：
+// 精确匹配，或 *.domain 后缀匹配（不支持 '*' 通配）。
+function hostAllowed(url) {
+    let host = '';
+    try {
+        host = new URL(String(url || '')).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (!host) return false;
+    return (manifestMedia().hosts || []).some(
+        (pattern) => pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1))),
+    );
+}
+
+function playbackHosts() {
+    return manifestMedia().hosts || [];
+}
+
+function hostOf(url) {
+    try {
+        return new URL(String(url || '')).hostname;
+    } catch {
+        return '';
+    }
+}
+
+// 最近一次播放解析记录（供诊断面板）：只记 host 与错误文本，不记完整 URL
+//（query 里可能有签名）；/lx/status 返回时去掉 url 字段。
+let lastResolve = null;
+function recordResolve(record) {
+    lastResolve = { at: Date.now(), ...record };
+    return lastResolve;
+}
+function sanitizedLastResolve() {
+    if (!lastResolve) return null;
+    const { url, ...rest } = lastResolve;
+    return rest;
 }
 
 /* ------------------------------------------------------------------ */
@@ -649,6 +736,16 @@ function listStoredScripts(host) {
 
 function bundledScriptPath() {
     return path.join(__dirname, 'user-api.js');
+}
+
+// 指定脚本的 URL host 列表：已导入的读数据目录文件，未指定（随包脚本）读 user-api.js。
+function scriptHosts(host, entry) {
+    try {
+        const file = entry ? path.join(dataDir(host), entry.file) : bundledScriptPath();
+        return extractScriptHosts(fs.readFileSync(file, 'utf8'));
+    } catch {
+        return [];
+    }
 }
 
 // 模块级单例：Registry 每次请求都会重新 create(host)，脚本运行时跨请求复用。
@@ -1056,15 +1153,30 @@ async function dispatchNative(operation, args) {
             const musicInfo = trackToMusicInfo(track);
             const source = musicInfo.source || 'kw';
             const quality = qualityForRequest(qualityId);
-            const url = await runtime.request(source, 'musicUrl', { type: quality, musicInfo });
-            return {
-                url,
-                tier: QUALITY_TIER[quality] || 'hq',
-                qualityId: quality,
-                providerTier: quality,
-                format: quality === 'flac' || quality === 'flac24bit' ? 'flac' : 'mp3',
-                bitrate: QUALITY_BITRATE[quality] || 320,
-            };
+            const started = Date.now();
+            try {
+                const url = await runtime.request(source, 'musicUrl', { type: quality, musicInfo });
+                const host = hostOf(url);
+                recordResolve({
+                    title: track.title || '', artist: track.artist || '', source, quality, url, host,
+                    hostAllowed: hostAllowed(url), ok: true, error: '', ms: Date.now() - started,
+                });
+                return {
+                    url,
+                    tier: QUALITY_TIER[quality] || 'hq',
+                    qualityId: quality,
+                    providerTier: quality,
+                    format: quality === 'flac' || quality === 'flac24bit' ? 'flac' : 'mp3',
+                    bitrate: QUALITY_BITRATE[quality] || 320,
+                };
+            } catch (error) {
+                recordResolve({
+                    title: track.title || '', artist: track.artist || '', source, quality, url: '', host: '',
+                    hostAllowed: false, ok: false,
+                    error: error && error.message ? error.message : String(error), ms: Date.now() - started,
+                });
+                throw error;
+            }
         }
         case 'lyrics': {
             const [track] = args || [];
@@ -1102,6 +1214,48 @@ async function dispatchNative(operation, args) {
     }
 }
 
+/* 导入共享路径：/lx/import（脚本全文）与 /lx/importUrl（先下载再导入）共用。 */
+/* 桌面端规则：解析头部、内容重复报错、上限 20 个、导入后自动切为当前源。  */
+async function importScript(host, script) {
+    if (typeof script !== 'string' || !script.trim()) throw fail(400, '缺少自定义源脚本内容');
+    if (Buffer.byteLength(script, 'utf8') > MAX_SCRIPT_BYTES) {
+        throw fail(400, '自定义源脚本过大（上限 9 MB）');
+    }
+    const info = parseScriptInfo(script);
+    const sha256 = crypto.createHash('sha256').update(script).digest('hex');
+    const stored = listStoredScripts(host);
+    if (stored.some((entry) => entry.sha256 === sha256)) throw fail(409, '该自定义源脚本已导入');
+    // 旧条目没有 sha256 字段时按文件内容比对。
+    for (const entry of stored) {
+        if (entry.sha256) continue;
+        try {
+            const existing = fs.readFileSync(path.join(dataDir(host), entry.file), 'utf8');
+            if (crypto.createHash('sha256').update(existing).digest('hex') === sha256) {
+                throw fail(409, '该自定义源脚本已导入');
+            }
+        } catch (error) {
+            if (error && error.code === 409) throw error;
+        }
+    }
+    if (stored.length >= MAX_SCRIPTS) throw fail(400, '自定义源最多导入 20 个，请先删除不用的');
+    const id = scriptId();
+    fs.mkdirSync(dataDir(host), { recursive: true });
+    fs.writeFileSync(path.join(dataDir(host), id + '.js'), script, 'utf8');
+    const state = readState(host);
+    state.scripts = listStoredScripts(host).filter((entry) => entry.id !== id);
+    state.scripts.unshift({ id, ...info, file: id + '.js', addedAt: Date.now(), sha256 });
+    state.activeId = id;
+    writeState(host, state);
+    invalidateRuntime();
+    const runtime = await loadRuntime(host);
+    return {
+        imported: { id, ...info, sha256, hosts: extractScriptHosts(script) },
+        inited: !!runtime.sources,
+        sources: runtime.sources,
+        hosts: extractScriptHosts(script),
+    };
+}
+
 async function dispatchRoute(route, params) {
     const host = this.host;
     // worker 有两种入口：前缀路由已剥掉 /lx（route='/status'），
@@ -1113,9 +1267,10 @@ async function dispatchRoute(route, params) {
         const scripts = listStoredScripts(host);
         const state = readState(host);
         const runtime = await loadRuntime(host).catch((error) => ({ error: error.message }));
+        const active = scripts.find((entry) => entry.id === state.activeId) || null;
         return {
             activeId: state.activeId,
-            scripts,
+            scripts: scripts.map((entry) => ({ ...entry, hosts: scriptHosts(host, entry) })),
             bundled: fs.existsSync(bundledScriptPath()),
             dataDir: dataDir(host),
             inited: !!(runtime && runtime.sources),
@@ -1125,28 +1280,31 @@ async function dispatchRoute(route, params) {
             updateAlert: runtime && runtime.updateAlert ? runtime.updateAlert : null,
             initError: runtime && runtime.error ? runtime.error : null,
             logs: runtime && runtime.logs ? runtime.logs.slice(-20) : [],
+            // 诊断用：当前源的播放域名、播放白名单、最近一次解析、上限。
+            hosts: scriptHosts(host, active),
+            playbackHosts: playbackHosts(),
+            lastResolve: sanitizedLastResolve(),
+            maxScripts: MAX_SCRIPTS,
         };
     }
     if (clean === '/import') {
         const script = typeof params === 'string' ? params : params && params.script;
-        if (typeof script !== 'string' || !script.trim()) throw fail(400, '缺少自定义源脚本内容');
-        if (Buffer.byteLength(script, 'utf8') > MAX_SCRIPT_BYTES) throw fail(400, '自定义源脚本过大（上限 2 MB）');
-        const info = parseScriptInfo(script);
-        const id = scriptId();
-        fs.mkdirSync(dataDir(host), { recursive: true });
-        fs.writeFileSync(path.join(dataDir(host), id + '.js'), script, 'utf8');
-        const state = readState(host);
-        state.scripts = listStoredScripts(host).filter((entry) => entry.id !== id);
-        state.scripts.unshift({ id, ...info, file: id + '.js', addedAt: Date.now() });
-        state.activeId = id;
-        writeState(host, state);
-        invalidateRuntime();
-        const runtime = await loadRuntime(host);
-        return {
-            imported: { id, ...info },
-            inited: !!runtime.sources,
-            sources: runtime.sources,
-        };
+        return importScript(host, script);
+    }
+    if (clean === '/importUrl') {
+        // 桌面端 UserApiOnlineImportModal 的做法：输入 http(s) 地址下载脚本再导入。
+        // httpRequest 自带 5 次重定向跟随与 gzip/deflate/br 解压。
+        const url = typeof params === 'string' ? params : params && params.url;
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
+            throw fail(400, '请输入 http(s) 开头的 js 地址');
+        }
+        const response = await httpRequest(url.trim(), { method: 'get', timeout: 30000 });
+        if (response.statusCode !== 200) throw fail(502, '下载失败：HTTP ' + response.statusCode);
+        const script = typeof response.body === 'string'
+            ? response.body
+            : Buffer.from(response.raw || '').toString('utf8');
+        const imported = await importScript(host, script);
+        return { ...imported, url: url.trim() };
     }
     if (clean === '/activate') {
         const id = params && params.id;
@@ -1157,7 +1315,10 @@ async function dispatchRoute(route, params) {
         writeState(host, state);
         invalidateRuntime();
         const runtime = await loadRuntime(host);
-        return { activeId: id, inited: !!runtime.sources, sources: runtime.sources };
+        return {
+            activeId: id, inited: !!runtime.sources, sources: runtime.sources,
+            hosts: scriptHosts(host, scripts.find((entry) => entry.id === id)),
+        };
     }
     if (clean === '/remove') {
         const id = params && params.id;
@@ -1168,7 +1329,9 @@ async function dispatchRoute(route, params) {
         if (state.activeId === id) state.activeId = null;
         writeState(host, state);
         invalidateRuntime();
-        return { removed: id };
+        const next = readState(host);
+        const nextActive = listStoredScripts(host).find((entry) => entry.id === next.activeId) || null;
+        return { removed: id, hosts: scriptHosts(host, nextActive) };
     }
     if (clean === '/resolve') {
         // 供设置页/调试直接验证脚本解析：{ source, action, musicInfo, type }。
@@ -1176,11 +1339,34 @@ async function dispatchRoute(route, params) {
         const source = (params && params.source) || 'kw';
         const action = (params && params.action) || 'musicUrl';
         const musicInfo = (params && params.musicInfo) || {};
-        if (action === 'musicUrl') {
-            const url = await runtime.request(source, 'musicUrl', { type: qualityForRequest(params && params.type), musicInfo });
-            return { url };
+        const started = Date.now();
+        try {
+            if (action === 'musicUrl') {
+                const quality = qualityForRequest(params && params.type);
+                const url = await runtime.request(source, 'musicUrl', { type: quality, musicInfo });
+                const host = hostOf(url);
+                recordResolve({
+                    title: musicInfo.name || '', artist: musicInfo.singer || '', source, quality, url, host,
+                    hostAllowed: hostAllowed(url), ok: true, error: '', ms: Date.now() - started,
+                });
+                return { url };
+            }
+            const value = await runtime.request(source, action, { musicInfo });
+            recordResolve({
+                title: musicInfo.name || '', artist: musicInfo.singer || '', source,
+                quality: qualityForRequest(params && params.type), url: '', host: '', hostAllowed: false,
+                ok: true, error: '', ms: Date.now() - started,
+            });
+            return value;
+        } catch (error) {
+            recordResolve({
+                title: musicInfo.name || '', artist: musicInfo.singer || '', source,
+                quality: qualityForRequest(params && params.type), url: '', host: '', hostAllowed: false,
+                ok: false, error: error && error.message ? error.message : String(error),
+                ms: Date.now() - started,
+            });
+            throw error;
         }
-        return runtime.request(source, action, { musicInfo });
     }
     throw fail(404, '未知洛雪路由：' + clean);
 }
@@ -1205,4 +1391,4 @@ function create(host, options) {
 
 module.exports = { create };
 // 仅供测试：不参与插件契约，Registry 只读 .create。
-module.exports._test = { parseScriptInfo, kwTypesFromMinfo, decodeKwLyric, formatPlayTime, parseDurationToMs, kwMusicInfo, httpRequest, httpGetJson, LxScriptRuntime };
+module.exports._test = { parseScriptInfo, kwTypesFromMinfo, decodeKwLyric, formatPlayTime, parseDurationToMs, kwMusicInfo, httpRequest, httpGetJson, LxScriptRuntime, extractScriptHosts, hostAllowed, MAX_SCRIPTS };

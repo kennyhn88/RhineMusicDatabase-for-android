@@ -441,7 +441,7 @@ Item {
     // 验证码只在输入组件和单次登录请求中短暂存在，提交后立即清空。
     Item {
         id: formFields
-        visible: rhine.state.modal === "playlist-form" || (rhine.state.modal === "login" && rhine.state.loginMethod === "phone")
+        visible: rhine.state.modal === "playlist-form" || rhine.state.modal === "lx-source" || (rhine.state.modal === "login" && rhine.state.loginMethod === "phone")
         x: (rhine.state.inputX || 0) * overlay.stageScale
         y: (rhine.state.modalOffset || 0) * overlay.stageScale
         width: (rhine.state.inputWidth || 0) * overlay.stageScale
@@ -487,10 +487,10 @@ Item {
             color: rhine.state.dark ? "#eeeeeb" : "#161914"
             font.pixelSize: 19 * overlay.stageScale
             cursorVisible: activeFocus && !rhine.performance.idle
-            maximumLength: rhine.state.modal === "login" ? 11 : 100
+            maximumLength: rhine.state.modal === "login" ? 11 : rhine.state.modal === "lx-source" ? 500 : 100
             enabled: rhine.state.modal !== "login" || !rhine.state.loginBusy
             inputMethodHints: rhine.state.modal === "login" ? Qt.ImhDigitsOnly : Qt.ImhNone
-            Accessible.name: rhine.state.modal === "playlist-form" ? "歌单名称" : "手机号码"
+            Accessible.name: rhine.state.modal === "playlist-form" ? "歌单名称" : rhine.state.modal === "lx-source" ? "js 地址" : "手机号码"
             Keys.onReturnPressed: {
                 if (rhine.state.modal !== "login") {
                     formFields.submit();
@@ -565,7 +565,7 @@ Item {
             opacity: enabled ? 1 : 0.5
             Text {
                 anchors.centerIn: parent
-                text: rhine.state.modal === "login" ? "登录 →" : "保存 →"
+                text: rhine.state.modal === "login" ? "登录 →" : rhine.state.modal === "lx-source" ? "导入 →" : "保存 →"
                 color: "#f0eee5"
                 font.pixelSize: 14 * overlay.stageScale
             }

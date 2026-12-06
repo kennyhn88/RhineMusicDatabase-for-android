@@ -63,6 +63,11 @@ bool alwaysVisible(const SettingsContext &) {
     return true;
 }
 
+// 洛雪自定义源分区：只有 lx 插件存在时才显示（随包内置或用户安装）。
+bool lxSourceVisible(const SettingsContext &) {
+    return ProviderRegistry::instance().contains("lx");
+}
+
 bool desktopWindowVisible(const SettingsContext &) {
     return PlatformFeatures::DesktopWindowControls;
 }
@@ -968,22 +973,23 @@ const QVector<SettingDescriptor> &descriptors() {
 const QVector<SettingsSection> &sections() {
     static const QVector<SettingsSection> values{
         {SectionId::Provider, 1, 10, "PROVIDER ACCESS", "音乐平台", "provider-card", 160, alwaysVisible},
-        {SectionId::Audio, 2, 20, "AUDIO", "音频", {}, 0, alwaysVisible},
-        {SectionId::Playback, 3, 30, "PLAYBACK", "播放", {}, 0, alwaysVisible},
-        {SectionId::Archive, 4, 35, "ARCHIVE DISPLAY", "资料库显示", {}, 0, alwaysVisible},
-        {SectionId::Preferences, 5, 40, "TERMINAL PREFERENCES", "终端偏好", {}, 0, alwaysVisible},
-        {SectionId::Rendering, 6, 50, "RENDERING SETTINGS", "渲染设置", {}, 0, alwaysVisible},
-        {SectionId::Experimental, 7, 60, "EXPERIMENTAL FEATURES", "实验性功能", "experimental", 220,
+        {SectionId::LxSource, 2, 15, "CUSTOM SOURCE", "自定义源", "lx-source", 120, lxSourceVisible},
+        {SectionId::Audio, 3, 20, "AUDIO", "音频", {}, 0, alwaysVisible},
+        {SectionId::Playback, 4, 30, "PLAYBACK", "播放", {}, 0, alwaysVisible},
+        {SectionId::Archive, 5, 35, "ARCHIVE DISPLAY", "资料库显示", {}, 0, alwaysVisible},
+        {SectionId::Preferences, 6, 40, "TERMINAL PREFERENCES", "终端偏好", {}, 0, alwaysVisible},
+        {SectionId::Rendering, 7, 50, "RENDERING SETTINGS", "渲染设置", {}, 0, alwaysVisible},
+        {SectionId::Experimental, 8, 60, "EXPERIMENTAL FEATURES", "实验性功能", "experimental", 220,
          alwaysVisible},
-        {SectionId::Storage, 8, 70, "STORAGE", "存储与缓存", "storage", 174, alwaysVisible},
+        {SectionId::Storage, 9, 70, "STORAGE", "存储与缓存", "storage", 174, alwaysVisible},
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
-        {SectionId::Performance, 9, 80, "PERFORMANCE", "性能与诊断", "performance", 220, alwaysVisible},
+        {SectionId::Performance, 10, 80, "PERFORMANCE", "性能与诊断", "performance", 220, alwaysVisible},
 #else
-        {SectionId::Performance, 9, 80, "PERFORMANCE", "性能与诊断", "performance", 120, alwaysVisible},
+        {SectionId::Performance, 10, 80, "PERFORMANCE", "性能与诊断", "performance", 120, alwaysVisible},
 #endif
-        {SectionId::Footer, 10, 90, "CONFIG", "配置管理", "defaults", 84, alwaysVisible},
-        {SectionId::Update, 11, 100, "SOFTWARE UPDATE", "软件更新", "update", 220, alwaysVisible},
-        {SectionId::Project, 12, 110, "PROJECT", "项目与开源参考", {}, 0, alwaysVisible}};
+        {SectionId::Footer, 11, 90, "CONFIG", "配置管理", "defaults", 84, alwaysVisible},
+        {SectionId::Update, 12, 100, "SOFTWARE UPDATE", "软件更新", "update", 220, alwaysVisible},
+        {SectionId::Project, 13, 110, "PROJECT", "项目与开源参考", {}, 0, alwaysVisible}};
     return values;
 }
 
