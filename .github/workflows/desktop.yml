@@ -633,9 +633,11 @@ jobs:
           key: qt-android-kit-${{ steps.qt-kit-key.outputs.signature }}
       - name: Restore debug signing keystore
         shell: bash
+        # 调试钥匙以 base64 文本存在仓库里（scripts/signing/rmd4a-debug.keystore.b64），
+        # Secret 粘贴两次都损坏，改从仓库文件还原。注意这是调试钥匙，不是发布钥匙。
         run: |
           set -euo pipefail
-          printf '%s' "${{ secrets.RMD_DEBUG_KEYSTORE_B64 }}" | base64 -d > "$GITHUB_WORKSPACE/debug.keystore"
+          base64 -d scripts/signing/rmd4a-debug.keystore.b64 > "$GITHUB_WORKSPACE/debug.keystore"
       - name: Build, sign and audit APK
         # 打包脚本内部会重建桥接 bundle（移动端 tmpdir 改写与断言在这里执行）、
         # 下载校验 libnode.so、签名并用 audit-android.py 检查权限白名单。
