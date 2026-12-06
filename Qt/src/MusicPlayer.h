@@ -1,6 +1,7 @@
 #pragma once
 #include "LyricsController.h"
 #include "PlaybackQueue.h"
+#include <functional>
 #include <optional>
 
 class MusicPlayer : public QObject {
@@ -37,6 +38,9 @@ class MusicPlayer : public QObject {
     static QString localQuality(const QJsonObject &track);
     static QString sourceQuality(const QString &provider, const QJsonObject &audio, bool trial = false);
     QString actualQuality;
+    // 本次播放地址是谁解析的：lx（洛雪自定义源）或平台 id；本地文件为 local。
+    // 诊断面板用它说明解析来源。
+    QString resolvedVia;
     QJsonObject localCovers;
     LyricsController lyrics;
     PlaybackQueue queue;
@@ -77,6 +81,12 @@ class MusicPlayer : public QObject {
     void prepare(QJsonObject track, quint64 generation, bool reload = false, bool alreadyPlaying = false,
                  const QJsonObject &adoptedAudio = {});
     QString effectivePlaybackQuality() const;
+    // 洛雪优先解析：有自定义源时，任何平台的歌都先走 lx（/lx/resolve-track）
+    // 取地址；解析不到或脚本不支持时走 onFallback（平台自身 playback）。
+    // 成功时 onResolved 收到 lx 返回的 audio 对象；失败不报错，只回退。
+    void resolveViaLx(const QJsonObject &track, MusicApi::Valid valid,
+                      const std::function<void(QJsonObject)> &onResolved,
+                      const std::function<void()> &onFallback);
     void finishOnlinePlayback(const QJsonObject &track, const QJsonObject &audio);
     void fail(QString error);
 #if defined(Q_OS_MACOS) || defined(Q_OS_IOS) || defined(Q_OS_WIN)

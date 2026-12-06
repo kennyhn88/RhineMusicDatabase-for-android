@@ -3,6 +3,12 @@
 把洛雪音乐（LX Music）的“自定义源”机制搬进 RMD4A：导入一份洛雪自定义源
 脚本（例如星海音乐源 v3.2.22），就能用它解析音乐播放地址。
 
+**模型（对照桌面版）**：平台只负责搜歌，洛雪源是所有平台默认优先的
+播放解析器。播任何平台的歌，都先走当前自定义源脚本解析地址；解析不到
+或脚本不支持时，再回退该平台自己的解析。不用切换到“洛雪音乐源”平台。
+桌面版就是这样：平台（kw/kg/tx/wy/mg）与接口源（apiSource）分开，
+各平台 `getMusicUrl` 只有一行，调当前接口源；音质也跟着接口源走。
+
 ## 它是什么、不是什么
 
 - **是**：LX 自定义源脚本运行器 + 酷我检索/歌词/封面。
@@ -31,13 +37,20 @@
      “导入本地文件”（系统文件选择器，只选 `.js`，可多选）或“在线导入”
      （输入 http(s) 地址下载后导入）。也可以直接把 `.js` 放进应用数据
      目录 `plugin-data/lx/`，插件启动时自动扫描。导入后自动切换为当前源。
-2. 在应用里切到“洛雪音乐源”提供方，搜歌、播放。播放失败时看提示：
-   - “未导入洛雪自定义源脚本” → 还没放脚本；
+2. 不用切平台：在任何平台（塞壬唱片等）搜歌、播放，都会先走当前自定义源
+   脚本解析地址。别的平台的歌没有酷我 songmid 时，插件按歌名+歌手在酷我
+   里找最匹配的一首再解析（标题、歌手都必须沾边，否则宁可失败回退平台
+   自身，也不播错歌）；lx 自己搜出的歌自带 songmid，直接解析。
+   播放失败时看提示：
+   - “未导入洛雪自定义源脚本” → 还没放脚本，直接走平台自身解析；
+   - “酷我未找到匹配歌曲” → 酷我里没有这首歌的匹配版本，回退平台自身；
    - “自定义源不支持 kw 的 musicUrl（flac）” → 脚本声明的音质里没有
-     flac，换 320k/128k 再试，或换一份支持该音质的脚本。
+     flac，现在会自动往下降档（flac24bit→flac→320k→128k），一般不会再
+     看到这个错。
    - 播放页底部有“临时诊断（播放排障）”面板：显示当前源、初始化状态、
      最近一次解析（歌曲/音质/解析出的 host/成功或错误）、该 host 是否在
-     播放白名单内、播放器当前报错——播不了时先看它。
+     播放白名单内、解析来源（洛雪还是平台回退）、跨平台匹配到的歌名、
+     播放器当前报错——播不了时先看它。
 
 ## 脚本管理（插件路由，前缀 /lx）
 
@@ -52,6 +65,7 @@
 | `/lx/activate` | `{ id }` → 切换当前源，返回该脚本的 hosts |
 | `/lx/remove` | `{ id }` → 删除已导入的脚本，返回剩余当前源的 hosts |
 | `/lx/resolve` | `{ source, action, musicInfo, type }` → 直接验证一次脚本解析，并记录到 `lastResolve` |
+| `/lx/resolve-track` | `{ title, artist, album, duration, songmid, type }` → 默认解析入口：有 songmid 直接解析，否则按歌名+歌手在酷我里匹配后再解析；返回 `{ url, tier, qualityId, providerTier, format, bitrate, matched, resolver: 'lx' }`，并记录到 `lastResolve`（含 `resolver` / `matchedTitle` / `matchedArtist` / `matchedSongmid` / `matchedDirect` / `requestedQuality`）。无脚本报 404（调用方回退平台自身），无匹配报 404 |
 
 导入规则（与 LX 桌面端 `importApi` 对齐）：脚本头注释必须有
 `@name/@description/@author/@homepage/@version`，否则按“无效的自定义源文件”
@@ -75,7 +89,12 @@ Qt 侧不需要改代码：描述文件（descriptor）由构建期
 
 - 音质：`128k / 320k / flac / flac24bit`，对应 tier
   `standard / hq / lossless / hires`。实际能播哪个档，取决于脚本在
-  `inited` 里声明的 qualitys；声明外的档位会明确报错，不会静默降档。
+  `inited` 里声明的 qualitys；要的档位脚本不支持时自动往下降档
+  （flac24bit→flac→320k→128k），返回实际用的档位，`lastResolve` 里
+  同时记 `requestedQuality`（要的）和 `quality`（实际用的）。别的平台
+  的档位 id（塞壬的 lossless/original 等）也会先映射到 LX 音质再解析。
+  音质跟着源走是桌面版的做法：桌面版切到脚本时按脚本声明重建
+  qualityList，这里插件内回退是同一效果的兜底。
 - 播放地址域名白名单（`AudioPlayer::allowsMediaEndpoint` 校验，精确匹配
   或 `*.domain` 后缀匹配，不支持 `*` 通配）有两层：
   1. **运行期动态合并（主路）**：导入/切换/删除脚本时，Qt 侧从脚本里扫出
@@ -87,6 +106,10 @@ Qt 侧不需要改代码：描述文件（descriptor）由构建期
   2. **manifest 保底**：`manifest.json` 的 `media.hosts` 里仍有星海三域名
      回退（`zddyr.top` / `*.zddyr.top` / `dpdns.org` / `*.dpdns.org`），
      随包脚本装完就能播，不依赖运行期合并。
+  3. **跨平台解析时的合并**：洛雪给别的平台解析出地址后，播放器按当前
+     平台的白名单校验该地址，所以 `MusicPlayer::resolveViaLx` 会把解析出
+     的 host 再合并进当前平台的运行期白名单（同一 `addRuntimePlaybackHosts`
+     机制），否则 `mediaLoad` 会拒掉。
 - 注意：插件自己的 `hostAllowed` 只看 manifest，不知道运行期合并的
   hosts。诊断面板“在白名单内”这一项是 Qt 侧拿合并后的
   `mediaPolicy("lx")` 算的，才是生效的判定；`/lx/status` 的

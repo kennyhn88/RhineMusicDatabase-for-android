@@ -315,6 +315,7 @@ void MusicPlayer::play(QJsonObject track, std::optional<QJsonArray> source, std:
     m_host->mediaControl(state["playing"].toBool() ? QStringLiteral("fade-out") : QStringLiteral("stop"));
     current = track;
     actualQuality.clear();
+    resolvedVia.clear();
     lyrics.clear();
     coverImage.clear();
     loading = true;
@@ -395,6 +396,7 @@ void MusicPlayer::prepare(QJsonObject track, quint64 generation, bool reload, bo
         m_resumePosition.reset();
         m_endSerial = m_host->mediaState().value("ended").toLongLong();
         actualQuality = localQuality(track);
+        resolvedVia = QStringLiteral("local");
         status = QStringLiteral("正在播放本地文件：") + track["format"].toString();
         loading = false;
         emit changed();
@@ -406,29 +408,55 @@ void MusicPlayer::prepare(QJsonObject track, quint64 generation, bool reload, bo
         finishOnlinePlayback(track, adoptedAudio);
         return;
     }
-    m_api->call(
-        previewRequested ? "preview" : "playback", {track, effectivePlaybackQuality(), alternative},
-        [this, track](MusicReply result) {
-            if (!result.ok()) {
-                fail(result.error);
-                return;
-            }
-            const auto audio = result.value.toObject();
-            const auto url = audio["url"].toString();
-            if (url.isEmpty()) {
-                fail(QStringLiteral("此歌曲暂无可用音源，请检查登录和歌曲权限"));
-                return;
-            }
-            m_host->mediaMetadata(track["title"].toString(), track["artist"].toString(),
-                                  track["album"].toString(), track["cover"].toString());
-            if (!m_host->mediaLoad(url, alternative, m_resumePosition.value_or(0),
-                                   m_resumePosition && m_resumePaused)) {
-                fail(QStringLiteral("音频地址不可用"));
-                return;
-            }
-            finishOnlinePlayback(track, audio);
-        },
-        valid(generation));
+    // 平台自身解析（回退路径；lx 解析不到或脚本不支持时走这里）。
+    const auto callProviderPlayback = [this, track, generation, previewRequested = previewRequested] {
+        m_api->call(
+            previewRequested ? "preview" : "playback", {track, effectivePlaybackQuality(), alternative},
+            [this, track](MusicReply result) {
+                if (!result.ok()) {
+                    fail(result.error);
+                    return;
+                }
+                const auto audio = result.value.toObject();
+                const auto url = audio["url"].toString();
+                if (url.isEmpty()) {
+                    fail(QStringLiteral("此歌曲暂无可用音源，请检查登录和歌曲权限"));
+                    return;
+                }
+                m_host->mediaMetadata(track["title"].toString(), track["artist"].toString(),
+                                      track["album"].toString(), track["cover"].toString());
+                if (!m_host->mediaLoad(url, alternative, m_resumePosition.value_or(0),
+                                       m_resumePosition && m_resumePaused)) {
+                    fail(QStringLiteral("音频地址不可用"));
+                    return;
+                }
+                finishOnlinePlayback(track, audio);
+            },
+            valid(generation));
+    };
+    // 洛雪优先解析（桌面版模型）：有自定义源时，任何平台的歌都先走 lx 解析
+    // 地址，不用切到洛雪平台；解析不到或脚本不支持时再回退平台自身。
+    // lx 曲目本身走平台 playback 已是脚本解析，不用再绕一次；试听只走平台
+    // 自身的 preview；本地曲目前面已处理。
+    if (!previewRequested && track["provider"].toString() != "lx" &&
+        track["provider"].toString() != "local" && ProviderRegistry::instance().contains("lx")) {
+        resolveViaLx(track, valid(generation),
+                     [this, track, callProviderPlayback](QJsonObject audio) {
+                         const auto url = audio["url"].toString();
+                         m_host->mediaMetadata(track["title"].toString(), track["artist"].toString(),
+                                               track["album"].toString(), track["cover"].toString());
+                         if (!m_host->mediaLoad(url, alternative, m_resumePosition.value_or(0),
+                                                m_resumePosition && m_resumePaused)) {
+                             // lx 给的地址加载失败，回退平台自身再试一次。
+                             callProviderPlayback();
+                             return;
+                         }
+                         finishOnlinePlayback(track, audio);
+                     },
+                     callProviderPlayback);
+        return;
+    }
+    callProviderPlayback();
 }
 
 /** 按当前平台支持的档位解析正常播放和提前准备使用的音源。 */
@@ -446,6 +474,50 @@ QString MusicPlayer::effectivePlaybackQuality() const {
     }
 
     return effectiveQuality;
+}
+
+/** 洛雪优先解析：调 lx 插件的 /lx/resolve-track，先走自定义源取地址。 */
+void MusicPlayer::resolveViaLx(const QJsonObject &track, MusicApi::Valid valid,
+                               const std::function<void(QJsonObject)> &onResolved,
+                               const std::function<void()> &onFallback) {
+    const auto extensions = track["extensions"].toObject();
+    const auto params = QJsonObject{
+        {"title", track["title"].toString()},
+        {"artist", track["artist"].toString()},
+        {"album", track["album"].toString()},
+        {"duration", track["duration"].toDouble()},
+        {"songmid", extensions["songmid"].toString()},
+        {"source", extensions["lxSource"].toString("kw")},
+        {"type", effectivePlaybackQuality()},
+    };
+    m_host->requestJson("/lx/resolve-track", params,
+                        [this, valid, onResolved, onFallback](QJsonObject response, QString error) {
+                            if (!valid()) {
+                                return;
+                            }
+                            if (!error.isEmpty()) {
+                                onFallback();
+                                return;
+                            }
+                            const auto body = response["body"].toObject();
+                            // 路由成功时 body 就是返回值；失败时 body 是 {code, message}。
+                            if (body.contains("code") && body["code"].toInt(200) != 200) {
+                                onFallback();
+                                return;
+                            }
+                            const auto audio = body;
+                            const auto url = QUrl(audio["url"].toString());
+                            if (url.isEmpty()) {
+                                onFallback();
+                                return;
+                            }
+                            // lx 解析出的地址要按当前平台的生效白名单校验：把该 host
+                            // 合并进当前平台的运行期白名单（与 lx 自身的合并同一机制），
+                            // 否则 mediaLoad 会按当前平台策略拒掉。
+                            ProviderRegistry::instance().addRuntimePlaybackHosts(
+                                m_api->provider, {url.host().toLower()});
+                            onResolved(audio);
+                        });
 }
 
 /** 更新一次在线曲目状态；自然加载和接管已播放音源共用历史及音质处理。 */
@@ -467,6 +539,8 @@ void MusicPlayer::finishOnlinePlayback(const QJsonObject &track, const QJsonObje
                           QString::fromUtf8(QJsonDocument(history).toJson(QJsonDocument::Compact)));
     trial = isTrialPlayback(audio);
     actualQuality = sourceQuality(m_api->provider, audio, trial);
+    // 解析来源：lx 返回的 audio 带 resolver:"lx"，平台自身没有该字段。
+    resolvedVia = audio["resolver"].toString(m_api->provider);
     status = trial ? QStringLiteral("当前音源为试听片段")
                    : QStringLiteral("正在播放：") + track["title"].toString();
     if (!audio["qualityFallback"].toString().isEmpty()) {
@@ -555,24 +629,43 @@ void MusicPlayer::prepareAppleTransition() {
     const auto stillPlaying = valid(m_generation);
     const auto revision = m_appleTransitionRevision;
     const auto epoch = m_host->epoch;
+    const auto transitionValid = [this, stillPlaying, revision, epoch] {
+        return stillPlaying() && revision == m_appleTransitionRevision && epoch == m_host->epoch;
+    };
     m_host->setAppleTransitionPreparation(AppleTransitionPreparation::ResolvingSource);
-    m_api->call(
-        "playback", {next, effectivePlaybackQuality(), alternative},
-        [this](MusicReply result) {
-            const auto audio = result.value.toObject();
-            const QUrl url(audio["url"].toString());
-            if (!result.ok() || url.isEmpty()) {
-                m_host->setAppleTransitionPreparation(AppleTransitionPreparation::SourceUnavailable);
-            } else if (isTrialPlayback(audio)) {
-                // 下一首若返回试听片段，交给曲尾的自然推进流程。
-                m_host->setAppleTransitionPreparation(AppleTransitionPreparation::Natural);
-            } else if (m_host->prepareAppleTransition(url, alternative)) {
-                m_appleNextAudio = audio;
-            }
-        },
-        [this, stillPlaying, revision, epoch] {
-            return stillPlaying() && revision == m_appleTransitionRevision && epoch == m_host->epoch;
-        });
+    // 下一首的平台自身解析（回退路径）。
+    const auto callProviderPlayback = [this, next, transitionValid] {
+        m_api->call(
+            "playback", {next, effectivePlaybackQuality(), alternative},
+            [this](MusicReply result) {
+                const auto audio = result.value.toObject();
+                const QUrl url(audio["url"].toString());
+                if (!result.ok() || url.isEmpty()) {
+                    m_host->setAppleTransitionPreparation(AppleTransitionPreparation::SourceUnavailable);
+                } else if (isTrialPlayback(audio)) {
+                    // 下一首若返回试听片段，交给曲尾的自然推进流程。
+                    m_host->setAppleTransitionPreparation(AppleTransitionPreparation::Natural);
+                } else if (m_host->prepareAppleTransition(url, alternative)) {
+                    m_appleNextAudio = audio;
+                }
+            },
+            transitionValid);
+    };
+    // 洛雪优先解析：下一首也是先走 lx，解析不到再回退平台自身。
+    if (next["provider"].toString() != "lx" && ProviderRegistry::instance().contains("lx")) {
+        resolveViaLx(next, transitionValid,
+                     [this](QJsonObject audio) {
+                         const QUrl url(audio["url"].toString());
+                         if (isTrialPlayback(audio)) {
+                             m_host->setAppleTransitionPreparation(AppleTransitionPreparation::Natural);
+                         } else if (m_host->prepareAppleTransition(url, alternative)) {
+                             m_appleNextAudio = audio;
+                         }
+                     },
+                     callProviderPlayback);
+        return;
+    }
+    callProviderPlayback();
 }
 
 void MusicPlayer::invalidateAppleTransition(bool keepSelection) {

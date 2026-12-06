@@ -323,3 +323,77 @@ test('音质回退：脚本只声明到 flac 时，要 flac24bit 降到 flac 播
     ]);
     assert.equal(low.qualityId, '128k');
 });
+
+test('跨平台匹配打分：标题/歌手/专辑/时长，宁可不匹配也不播错歌', () => {
+    const { normalizeForMatch, matchScore, matchAccepted } = plugin._test;
+    assert.equal(normalizeForMatch('听海（萨克斯版）'), normalizeForMatch('听海'));
+    assert.equal(normalizeForMatch('  Fa Ruxue '), 'faruxue');
+    const want = { title: '听海', artist: '张惠妹', album: 'Bad Boy', durationMs: 240000 };
+    const exact = { title: '听海', artist: '张惠妹', album: 'Bad Boy', durationMs: 241000 };
+    const exactScore = matchScore(want, exact);
+    assert.deepEqual(
+        [exactScore.titleScore, exactScore.artistScore, exactScore.albumScore, exactScore.durationScore],
+        [3, 2, 1, 1],
+    );
+    assert.equal(matchAccepted(want, exactScore), true);
+    // 标题对、歌手不对：不接受，回退平台自身。
+    const wrongArtist = matchScore(want, { title: '听海', artist: '李宗盛', album: '', durationMs: 0 });
+    assert.equal(matchAccepted(want, wrongArtist), false);
+    // 标题不对：不接受。
+    const wrongTitle = matchScore(want, { title: '听雨', artist: '张惠妹', album: '', durationMs: 0 });
+    assert.equal(matchAccepted(want, wrongTitle), false);
+    // 多歌手用顿号：任一相符即可。
+    const feat = matchScore(
+        { title: '夜曲', artist: '周杰伦、费玉清', album: '', durationMs: 0 },
+        { title: '夜曲', artist: '周杰伦', album: '', durationMs: 0 },
+    );
+    assert.equal(feat.artistScore, 2);
+    assert.equal(matchAccepted({ title: '夜曲', artist: '周杰伦、费玉清', album: '', durationMs: 0 }, feat), true);
+    // 无歌手信息时只认标题全等。
+    const noArtist = { title: '听海', artist: '', album: '', durationMs: 0 };
+    assert.equal(matchAccepted(noArtist, matchScore(noArtist, { title: '听海', artist: '张惠妹', album: '', durationMs: 0 })), true);
+    assert.equal(matchAccepted(noArtist, matchScore(noArtist, { title: '听海啊', artist: '张惠妹', album: '', durationMs: 0 })), false);
+});
+
+test('/lx/resolve-track：直接 songmid 解析、应用档位映射、解析来源标记', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const api = plugin.create(hostWithDataDir(tmp));
+    await api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT });
+    const track = { id: 'kw_118990', title: '发如雪', artist: '周杰伦', extensions: { lxSource: 'kw', songmid: '118990' } };
+    const direct = await api.dispatchRoute('/lx/resolve-track', {
+        title: track.title, artist: track.artist, songmid: '118990', type: 'flac24bit',
+    });
+    assert.equal(direct.url, 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3');
+    assert.equal(direct.qualityId, 'flac24bit');
+    assert.equal(direct.tier, 'hires');
+    assert.equal(direct.resolver, 'lx');
+    assert.equal(direct.matched, null);
+    // 应用侧档位（塞壬 lossless / 原始）映射到 LX 音质。
+    const lossless = await api.dispatchRoute('/lx/resolve-track', {
+        title: track.title, artist: track.artist, songmid: '118990', type: 'lossless',
+    });
+    assert.equal(lossless.qualityId, 'flac');
+    const original = await api.dispatchRoute('/lx/resolve-track', {
+        title: track.title, artist: track.artist, songmid: '118990', type: 'original',
+    });
+    assert.equal(original.qualityId, 'flac24bit');
+    // lastResolve 记录解析来源与实际音质。
+    const status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.lastResolve.ok, true);
+    assert.equal(status.lastResolve.resolver, 'lx');
+    assert.equal(status.lastResolve.matchedDirect, true);
+    // 只声明到 flac 的脚本：要 flac24bit 降到 flac。
+    const flacOnly = EXAMPLE_SCRIPT.replace(
+        "qualitys: ['128k', '320k', 'flac', 'flac24bit']",
+        "qualitys: ['128k', '320k', 'flac']",
+    );
+    await api.dispatchRoute('/lx/import', { script: flacOnly });
+    const fallback = await api.dispatchRoute('/lx/resolve-track', {
+        title: track.title, artist: track.artist, songmid: '118990', type: 'flac24bit',
+    });
+    assert.equal(fallback.qualityId, 'flac');
+    const status2 = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status2.lastResolve.quality, 'flac');
+    assert.equal(status2.lastResolve.requestedQuality, 'flac24bit');
+});

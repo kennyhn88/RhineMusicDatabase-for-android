@@ -536,7 +536,7 @@ bool NativeHud::lxHostAllowed(const QString &url) const {
     return false;
 }
 
-// 刷新诊断面板：当前源状态 + 对当前曲目实测一次 /lx/resolve。
+// 刷新诊断面板：当前源状态 + 对当前曲目实测一次 /lx/resolve-track。
 // 行文本由 lxDiagnosticsText() 拼好，桌面端画在播放页、移动端经 sourceState 交给队列页。
 void NativeHud::lxRefreshDiagnostics() {
     lxDiagnosticsLines.clear();
@@ -566,21 +566,16 @@ void NativeHud::lxRefreshDiagnostics() {
             host->invalidate();
             return;
         }
-        // 对当前曲目实测一次解析（与播放走同一条 /lx/resolve），不要只写静态文字。
+        // 对当前曲目实测一次解析（与播放走同一条 /lx/resolve-track，含跨平台
+        // 找歌与音质回退），不要只写静态文字。
         const auto extensions = current["extensions"].toObject();
-        QJsonObject musicInfo{
-            {"name", current["title"]},
-            {"singer", current["artist"]},
-            {"albumName", current["album"]},
-            {"songmid", extensions["songmid"]},
-            {"source", extensions["lxSource"].toString("kw")},
-            {"interval", extensions["interval"]},
-            {"img", current["cover"]},
-        };
-        owner->m_host->requestJson("/lx/resolve",
-                                   {{"source", musicInfo["source"]},
-                                    {"action", "musicUrl"},
-                                    {"musicInfo", musicInfo},
+        owner->m_host->requestJson("/lx/resolve-track",
+                                   {{"title", current["title"]},
+                                    {"artist", current["artist"]},
+                                    {"album", current["album"]},
+                                    {"duration", current["duration"]},
+                                    {"songmid", extensions["songmid"]},
+                                    {"source", extensions["lxSource"].toString("kw")},
                                     {"type", owner->m_music->player.quality}},
                                    [owner, host](QJsonObject resolveResponse, QString resolveError) {
                                        Q_UNUSED(resolveResponse);
@@ -621,6 +616,12 @@ QStringList NativeHud::lxDiagnosticsText() const {
                  QStringLiteral(" · 位置 %1 / %2")
                      .arg(player.state["position"].toDouble())
                      .arg(player.state["duration"].toDouble()));
+    // 解析来源：本次播放地址是谁给的（lx 脚本还是平台自身回退）。
+    if (!player.resolvedVia.isEmpty()) {
+        lines.append(QStringLiteral("解析来源：") +
+                     (player.resolvedVia == "lx" ? QStringLiteral("洛雪自定义源")
+                                                 : MusicApi::providerName(player.resolvedVia)));
+    }
     if (lxStatus.isEmpty()) {
         lines.append(QStringLiteral("源状态：未读取（打开管理页刷新）"));
         return lines;
@@ -644,6 +645,16 @@ QStringList NativeHud::lxDiagnosticsText() const {
                          .arg(last["title"].toString(), last["artist"].toString(), last["quality"].toString())
                          .arg(last["ms"].toInt())
                          .arg(last["ok"].toBool() ? QStringLiteral("成功") : QStringLiteral("失败")));
+        // 跨平台找歌时显示匹配到的酷我曲目；音质降档时显示回退。
+        if (!last["matchedDirect"].toBool() && !last["matchedTitle"].toString().isEmpty()) {
+            lines.append(QStringLiteral("跨平台匹配：%1 - %2")
+                             .arg(last["matchedTitle"].toString(), last["matchedArtist"].toString()));
+        }
+        if (!last["requestedQuality"].toString().isEmpty() &&
+            last["requestedQuality"].toString() != last["quality"].toString()) {
+            lines.append(QStringLiteral("音质回退：%1 → %2")
+                             .arg(last["requestedQuality"].toString(), last["quality"].toString()));
+        }
         if (!last["host"].toString().isEmpty()) {
             lines.append(QStringLiteral("解析出 host：%1（在白名单内：%2）")
                              .arg(last["host"].toString())

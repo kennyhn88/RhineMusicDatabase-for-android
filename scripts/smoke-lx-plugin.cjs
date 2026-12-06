@@ -5,6 +5,7 @@
  * 洛雪音乐源插件（lx）真实接口 smoke。
  * 需要联网（search.kuwo.cn、mlyric.kuwo.cn、www.kuwo.cn）。
  * 覆盖：酷我检索 → 详情/歌曲 → 歌词 → 示例脚本导入/初始化/解析播放 →
+ * /lx/resolve-track（直接解析、跨平台匹配、无匹配拒绝）→
  * worker IPC（/plugin/lx/search 与 /lx/status 路由）。
  * 每一步都用 MusicBridge/plugins/sdk/models.cjs 做模型校验，失败即非零退出。
  *
@@ -76,6 +77,28 @@ async function main() {
         '随包星海解析出播放地址：' + bundledPlayback.url,
     );
     console.log('   解析 host：' + new URL(bundledPlayback.url).hostname);
+
+    // 4b. /lx/resolve-track（洛雪做默认解析器）：直接 songmid 与跨平台匹配。
+    const direct = await api.dispatchRoute('/lx/resolve-track', {
+        title: first.title, artist: first.artist, songmid: first.extensions.songmid, type: 'flac24bit',
+    });
+    check(/^https?:\/\//.test(direct.url), 'resolve-track 直接解析出播放地址：' + direct.url);
+    check(direct.resolver === 'lx', 'resolve-track 标记解析来源 lx');
+    check(direct.qualityId === 'flac', '星海只到 flac：要 flac24bit 回退到 flac（qualityId=' + direct.qualityId + '）');
+    check(direct.matched === null, '直接解析不走跨平台匹配');
+    const matched = await api.dispatchRoute('/lx/resolve-track', {
+        title: '发如雪', artist: '周杰伦', type: '320k',
+    });
+    check(/^https?:\/\//.test(matched.url), 'resolve-track 跨平台匹配后解析出播放地址');
+    check(matched.matched && matched.matched.title === '发如雪', '跨平台匹配到：' + (matched.matched && matched.matched.title + ' - ' + matched.matched.artist));
+    check(matched.matched && matched.matched.songmid, '匹配结果带 kw songmid');
+    let noMatchError = null;
+    try {
+        await api.dispatchRoute('/lx/resolve-track', { title: '不存在的歌名xyz123', artist: '不存在的歌手xyz123', type: '320k' });
+    } catch (error) {
+        noMatchError = error;
+    }
+    check(noMatchError && /未找到匹配/.test(noMatchError.message), 'resolve-track 无匹配时报 404，不播错歌');
 
     // 5. 导入示例脚本 → 初始化 → 解析播放
     const example = fs.readFileSync(path.join(pluginDir, 'user-api.example.js'), 'utf8');

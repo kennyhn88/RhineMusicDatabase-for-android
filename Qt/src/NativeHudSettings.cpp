@@ -361,6 +361,7 @@ void NativeHud::paintSettingsCustomSection(const QString &renderer, const QRectF
                                                    ? "：" + lxStatus["initError"].toString()
                                                    : QString());
         const auto note = state + QStringLiteral(" · 已导入 %1 个").arg(count) +
+                          QStringLiteral(" · 各平台播放默认优先用它解析，无需切换平台") +
                           (lxStatusMessage.isEmpty() ? QString() : " · " + lxStatusMessage);
         sectionRow(4, "CUSTOM SOURCE", QStringLiteral("自定义源"), QStringLiteral("管理自定义源 ↗"),
                    "lx:manage", QStringLiteral("管理自定义源"), note);

@@ -921,6 +921,90 @@ async function kwSearch(text, page, limit, retry = 0) {
     };
 }
 
+/* 跨平台找歌：别的平台的歌没有 kw songmid，洛雪做默认解析器时先按
+// 歌名+歌手在酷我里找最匹配的一首（对应桌面版 getOtherSource 的思路），
+// 再用它的 songmid 解析。匹配要严：标题必须沾边、歌手必须沾边，否则
+// 宁可失败回退平台自身，也不播错歌。 */
+function normalizeForMatch(text) {
+    return String(text || '')
+        .toLowerCase()
+        .replace(/\(.*?\)|（.*?）|\[.*?\]|【.*?】/g, '') // 去掉括号里的版本备注
+        .replace(/[^\p{L}\p{N}]+/gu, ''); // 只留字母数字（中日韩 + 拉丁 + 数字）
+}
+
+function artistParts(text) {
+    return String(text || '')
+        .split(/[、,&/／]+/)
+        .map((part) => normalizeForMatch(part))
+        .filter(Boolean);
+}
+
+function matchScore(want, got) {
+    const wt = normalizeForMatch(want.title);
+    const gt = normalizeForMatch(got.title);
+    let titleScore = 0;
+    if (wt && wt === gt) titleScore = 3;
+    else if (wt && gt && (gt.includes(wt) || wt.includes(gt))) titleScore = 2;
+    const wantArtists = artistParts(want.artist);
+    const gotArtists = artistParts(got.artist);
+    let artistScore = 0;
+    if (wantArtists.length && gotArtists.length) {
+        if (wantArtists.some((a) => gotArtists.includes(a))) artistScore = 2;
+        else if (wantArtists.some((a) => gotArtists.some((b) => b.includes(a) || a.includes(b)))) artistScore = 1;
+    }
+    let albumScore = 0;
+    const wal = normalizeForMatch(want.album);
+    const gal = normalizeForMatch(got.album);
+    if (wal && gal && wal === gal) albumScore = 1;
+    let durationScore = 0;
+    if (want.durationMs > 0 && got.durationMs > 0 && Math.abs(want.durationMs - got.durationMs) <= 2000) {
+        durationScore = 1;
+    }
+    return {
+        titleScore, artistScore, albumScore, durationScore,
+        total: titleScore + artistScore + albumScore + durationScore,
+    };
+}
+
+function matchAccepted(want, score) {
+    if (score.titleScore < 2) return false;
+    if (artistParts(want.artist).length > 0) {
+        return score.artistScore >= 1 && score.total >= 4;
+    }
+    return score.titleScore === 3;
+}
+
+async function matchKwTrack(want) {
+    const query = [want.title, want.artist].filter(Boolean).join(' ').trim();
+    if (!query) return null;
+    const result = await kwSearch(query, 1, 10);
+    let best = null;
+    let bestScore = null;
+    for (const entity of result.items || []) {
+        const got = {
+            title: entity.title || '',
+            artist: entity.artist || '',
+            album: entity.album || '',
+            durationMs: Number(entity.duration || 0),
+        };
+        const score = matchScore(want, got);
+        if (!matchAccepted(want, score)) continue;
+        if (!bestScore || score.total > bestScore.total) {
+            bestScore = score;
+            best = {
+                title: got.title, artist: got.artist, album: got.album,
+                duration: got.durationMs, songmid: (entity.extensions || {}).songmid || '',
+                score: score.total,
+            };
+        }
+    }
+    if (!best || !best.songmid) return null;
+    // 命中后进检索缓存，后续 songs/detail 只传 id 也能取到实体。
+    const cached = (result.items || []).find((entity) => (entity.extensions || {}).songmid === best.songmid);
+    if (cached) cacheSearchEntities([cached]);
+    return best;
+}
+
 async function kwSonginfoAndLrc(songmid, retry = 0) {
     // 注意：www.kuwo.cn/api/www/music/musicInfo 需要 kw_token 才会放行，
     // 实测无 token 直接报 {"success":false,"message":"The request is illegal!"}，
@@ -1012,8 +1096,17 @@ function trackToMusicInfo(track) {
 
 function qualityForRequest(qualityId) {
     if (QUALITY_TIER[qualityId]) return qualityId;
+    // 应用侧音质档位（各平台 qualityOptions 的 id）→ LX 音质：
+    // 洛雪做默认解析器后，别的平台（如塞壬）的档位（lossless/original 等）
+    // 也会传进来，按档位映射后再由 pickSupportedQuality 按脚本能力降档。
+    if (TIER_TO_QUALITY[qualityId]) return TIER_TO_QUALITY[qualityId];
     return '320k';
 }
+
+// 应用档位 → LX 音质（与 QUALITY_TIER 反向）。
+const TIER_TO_QUALITY = {
+    standard: '128k', hq: '320k', lossless: 'flac', hires: 'flac24bit', master: 'flac24bit', original: 'flac24bit',
+};
 
 /* 音质回退：脚本只声明到 flac 时，应用要 flac24bit 不能直接失败——
 // 降到脚本支持的最高音质（flac24bit → flac → 320k → 128k）。都不支持时
@@ -1347,6 +1440,69 @@ async function dispatchRoute(route, params) {
         const nextActive = listStoredScripts(host).find((entry) => entry.id === next.activeId) || null;
         return { removed: id, hosts: scriptHosts(host, nextActive) };
     }
+    if (clean === '/resolve-track') {
+        // 洛雪做默认解析器：播任何平台的歌都先走这里。
+        // 有 kw songmid（lx 曲目）直接解析；否则按歌名+歌手在酷我里找最匹配
+        // 的一首再解析。{ title, artist, album, duration, songmid, type }。
+        // 无脚本时 requireRuntime 报 404，调用方回退平台自身。
+        const runtime = await requireRuntime(host);
+        const title = String((params && params.title) || '').trim();
+        const artist = String((params && params.artist) || '').trim();
+        const album = String((params && params.album) || '').trim();
+        const durationMs = Number((params && params.duration) || 0) || 0;
+        let songmid = String((params && params.songmid) || '').trim();
+        const requestedQuality = qualityForRequest(params && params.type);
+        const started = Date.now();
+        let matched = null;
+        try {
+            if (!songmid) {
+                if (!title) throw fail(400, '缺少曲目信息，无法匹配');
+                matched = await matchKwTrack({ title, artist, album, durationMs });
+                if (!matched) throw fail(404, '酷我未找到匹配歌曲');
+                songmid = matched.songmid;
+            }
+            const quality = pickSupportedQuality(runtime, 'kw', requestedQuality);
+            const musicInfo = {
+                name: matched ? matched.title : title,
+                singer: matched ? matched.artist : artist,
+                albumName: matched ? matched.album : album,
+                songmid, source: 'kw',
+                interval: formatPlayTime(Math.round((matched ? matched.duration : durationMs) / 1000)),
+                img: '',
+            };
+            const url = await runtime.request('kw', 'musicUrl', { type: quality, musicInfo });
+            const host = hostOf(url);
+            recordResolve({
+                title, artist, source: 'kw', quality, requestedQuality, url, host,
+                hostAllowed: hostAllowed(url), ok: true, error: '', ms: Date.now() - started,
+                resolver: 'lx',
+                matchedTitle: matched ? matched.title : '', matchedArtist: matched ? matched.artist : '',
+                matchedSongmid: songmid, matchedDirect: !matched,
+            });
+            return {
+                url,
+                tier: QUALITY_TIER[quality] || 'hq',
+                qualityId: quality,
+                providerTier: quality,
+                format: quality === 'flac' || quality === 'flac24bit' ? 'flac' : 'mp3',
+                bitrate: QUALITY_BITRATE[quality] || 320,
+                matched: matched
+                    ? { title: matched.title, artist: matched.artist, album: matched.album, songmid, duration: matched.duration }
+                    : null,
+                resolver: 'lx',
+            };
+        } catch (error) {
+            recordResolve({
+                title, artist, source: 'kw', quality: requestedQuality, requestedQuality, url: '', host: '',
+                hostAllowed: false, ok: false,
+                error: error && error.message ? error.message : String(error), ms: Date.now() - started,
+                resolver: 'lx',
+                matchedTitle: matched ? matched.title : '', matchedArtist: matched ? matched.artist : '',
+                matchedSongmid: songmid, matchedDirect: !matched,
+            });
+            throw error;
+        }
+    }
     if (clean === '/resolve') {
         // 供设置页/调试直接验证脚本解析：{ source, action, musicInfo, type }。
         const runtime = await requireRuntime(host);
@@ -1406,4 +1562,4 @@ function create(host, options) {
 
 module.exports = { create };
 // 仅供测试：不参与插件契约，Registry 只读 .create。
-module.exports._test = { parseScriptInfo, kwTypesFromMinfo, decodeKwLyric, formatPlayTime, parseDurationToMs, kwMusicInfo, httpRequest, httpGetJson, LxScriptRuntime, extractScriptHosts, hostAllowed, MAX_SCRIPTS };
+module.exports._test = { parseScriptInfo, kwTypesFromMinfo, decodeKwLyric, formatPlayTime, parseDurationToMs, kwMusicInfo, httpRequest, httpGetJson, LxScriptRuntime, extractScriptHosts, hostAllowed, MAX_SCRIPTS, normalizeForMatch, matchScore, matchAccepted, matchKwTrack };
