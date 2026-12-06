@@ -113,6 +113,21 @@ class OpticalSceneController {
         private const val ENTRY_DEPTH = 28.0
         private const val CONVERGED = 0.0001
         private const val SETTLED_LIFT = 0.01
+
+        /** 扫描波衰减到该值以下即可视为「看不见了」（exp(-3t)，约 2.3 秒）。 */
+        private const val SCAN_BLEND_EPS = 0.002
+
+        /** 脉冲增益收敛阈值（它乘在涟漪上，1e-3 远低于一个像素）。 */
+        private const val PULSE_GAIN_EPS = 0.001
+
+        /** 详情过渡（detail）收敛阈值。 */
+        private const val DETAIL_EPS = 0.0005
+
+        /** 相机眼位 / 注视点的收敛误差上限（世界单位）：只作兜底，真正判据是位移。 */
+        private const val CAMERA_EPS = 0.05
+
+        /** 相机每帧位移的收敛阈值（世界单位 / 度）：位移小于它即视为已经收敛到位。 */
+        private const val CAMERA_MOVE_EPS = 2e-5
         private const val PULSE_LIFE = 3.2
         private const val MAX_PULSES = 6
         private const val MAX_RETURNING = 48
@@ -193,35 +208,136 @@ class OpticalSceneController {
         }
     }
 
-    @Volatile
-    var isPlaying: Boolean = false
+    // ------------------------------------------------------------------
+    // 配置项：宿主直接赋值，属性名 / 类型 / 默认值保持不变，
+    // 只是 setter 里额外触发一次失效（按需渲染）。
+    // ------------------------------------------------------------------
 
     @Volatile
-    var targetDarkTheme: Boolean = true
+    private var isPlayingState: Boolean = false
+
+    /** 播放中：唱片自转（还要 [discRotationEnabled] 为真）。 */
+    var isPlaying: Boolean
+        get() = isPlayingState
+        set(value) {
+            isPlayingState = value
+            requestInvalidate()
+        }
 
     @Volatile
-    var targetDetailMode: Boolean = false
+    private var targetDarkThemeState: Boolean = true
+
+    /** 目标主题（深色）。主题波由 [toggleTheme] / [setThemeDark] 启动。 */
+    var targetDarkTheme: Boolean
+        get() = targetDarkThemeState
+        set(value) {
+            targetDarkThemeState = value
+            requestInvalidate()
+        }
+
+    @Volatile
+    private var targetDetailModeState: Boolean = false
+
+    /** 详情态开关：详情页的镜头 / 抬升 / 解密过渡都跟着它走。 */
+    var targetDetailMode: Boolean
+        get() = targetDetailModeState
+        set(value) {
+            targetDetailModeState = value
+            requestInvalidate()
+        }
+
+    @Volatile
+    private var panelTopRatioState: Float = 0.51f
 
     /** 详情面板顶边占屏幕高度的比例（由 DetailSheet 布局回报；详情展开时 songPanelTop 收敛到该值）。 */
-    @Volatile
-    var panelTopRatio: Float = 0.51f
+    var panelTopRatio: Float
+        get() = panelTopRatioState
+        set(value) {
+            panelTopRatioState = value
+            requestInvalidate()
+        }
 
     @Volatile
-    var detailScope: CdDetailScope = CdDetailScope.EXTENDED
+    private var detailScopeState: CdDetailScope = CdDetailScope.EXTENDED
+
+    /** 详情态取景范围：EXTENDED 保留邻卡精细盒体。 */
+    var detailScope: CdDetailScope
+        get() = detailScopeState
+        set(value) {
+            detailScopeState = value
+            requestInvalidate()
+        }
 
     @Volatile
-    var discRotationEnabled: Boolean = true
+    private var discRotationEnabledState: Boolean = true
+
+    /** 是否允许唱片自转。 */
+    var discRotationEnabled: Boolean
+        get() = discRotationEnabledState
+        set(value) {
+            discRotationEnabledState = value
+            requestInvalidate()
+        }
 
     @Volatile
-    var reducedMotion: Boolean = false
+    private var reducedMotionState: Boolean = false
+
+    /** 减弱动效：弹簧与过渡改为瞬时收敛；唱片自转不受它影响（与原实现一致）。 */
+    var reducedMotion: Boolean
+        get() = reducedMotionState
+        set(value) {
+            reducedMotionState = value
+            requestInvalidate()
+        }
+
+    @Volatile
+    private var animationSpeedState: Float = 1f
 
     /** 其他动画的时间步倍率：1f 为现有动画速度（设置项「2×」），0.5f 为「1×」。 */
+    var animationSpeed: Float
+        get() = animationSpeedState
+        set(value) {
+            animationSpeedState = value
+            requestInvalidate()
+        }
+
     @Volatile
-    var animationSpeed: Float = 1f
+    private var cdRotationSpeedState: Float = 1f
 
     /** CD 内盘旋转速度倍率：与 [animationSpeed] 分开设置（1f 为现有旋转速度）。 */
+    var cdRotationSpeed: Float
+        get() = cdRotationSpeedState
+        set(value) {
+            cdRotationSpeedState = value
+            requestInvalidate()
+        }
+
+    // ------------------------------------------------------------------
+    // 按需渲染：失效通知 + 「是否还需要下一帧」
+    // ------------------------------------------------------------------
+
+    /**
+     * 请求重绘的回调（视图注册为 GLSurfaceView.requestRender()）。
+     * 可能在任意线程被调用，回调自身必须线程安全；这里保证不抛异常、不阻塞。
+     */
     @Volatile
-    var cdRotationSpeed: Float = 1f
+    var onInvalidate: (() -> Unit)? = null
+
+    /** 触发一次重绘；回调异常一律吞掉，避免把调用方（宿主线程）带崩。 */
+    private fun requestInvalidate() {
+        val callback = onInvalidate ?: return
+        runCatching { callback() }
+    }
+
+    /**
+     * 当前场景是否还需要继续渲染。
+     *
+     * 只有「非环境」动画在跑时才为真：镜头 / 主体弹簧、拖拽、惯性、详情过渡、
+     * 唱片自转、开屏时间轴、脉冲、扫描衰减、主题波、解密时间轴。
+     * 呼吸（[breathingPhase] / [idleGain]）与 [scanTime] 这类「没交互也在动」的环境效果不计入，
+     * 它们在静止时会被原地冻结（见 [advanceLocked]）。
+     */
+    fun needsFrame(): Boolean = synchronized(lock) { sceneActiveLocked() }
 
     /** 开屏时间轴（秒）：[startBoot] 归零，随场景帧推进，到 [BootTimeline.DURATION] 自动结束。 */
     @Volatile
@@ -505,6 +621,17 @@ class OpticalSceneController {
             clarity = 1.0
         }
 
+        /**
+         * 清晰度是否还在变化：解密时间轴在跑（[active] 且已放行），
+         * 或退出详情后的清晰度衰减未结束。等待放行期间画面不变，不算「在动」。
+         */
+        val moving: Boolean
+            get() = if (active) {
+                elapsed >= 0.0 && elapsed < maxElapsed - 1e-9
+            } else {
+                clarity > 0.0005
+            }
+
         fun update(seconds: Double, ready: Boolean, reduced: Boolean) {
             if (!active) {
                 clarity = if (reduced) 0.0 else clarity * exp(-max(0.0, seconds) * RATE_CLARITY_DECAY)
@@ -567,6 +694,9 @@ class OpticalSceneController {
     private var simTimeSec = 0.0
     private var lastTimeNs = 0L
     private var discAngle = 0f
+
+    /** 相机（眼位 / 注视点 / 视场角）是否已经收敛到目标。 */
+    private var cameraSettled = false
 
     private val themeWave = ThemeWave()
     private val decryption = Decryption()
@@ -639,6 +769,7 @@ class OpticalSceneController {
                 val selected = wrapIndex(actorRow - column.firstRow, count)
                 columns[column.key] = Column(column.id, column.key, column.title, count, actorRow - selected, actorRow)
             }
+            requestInvalidate()
         }
 
     val selectedTrackIndex: Int
@@ -713,6 +844,7 @@ class OpticalSceneController {
                 }
             }
         }
+        requestInvalidate()
     }
 
     /** 在当前栏内选中曲目（不触发回调）。 */
@@ -723,6 +855,7 @@ class OpticalSceneController {
             val row = nearestCopy(column.firstRow + clamped, actorRow.toDouble(), column.count)
             selectCellLocked(CellCoord(actorLane, row), notify = false)
         }
+        requestInvalidate()
     }
 
     /** 在当前栏内步进曲目并回调（2D 列表滚动步进用）。 */
@@ -736,6 +869,7 @@ class OpticalSceneController {
             event = activeKey to next
         }
         event?.let { onCellChanged?.invoke(it.first, it.second) }
+        requestInvalidate()
     }
 
     fun toggleTheme() {
@@ -769,6 +903,7 @@ class OpticalSceneController {
             pulses.clear()
             lastInteraction = simTimeSec
         }
+        requestInvalidate()
     }
 
     /** 「ENTER SYSTEM ↗」：跳过开屏，3D 场景立刻按 archive 视角渐入。 */
@@ -778,6 +913,7 @@ class OpticalSceneController {
             bootActive = false
             bootElapsed = BootTimeline.DURATION
         }
+        requestInvalidate()
     }
 
     // ------------------------------------------------------------------
@@ -807,6 +943,7 @@ class OpticalSceneController {
             val basis = dragProjectionLocked()
             drag.start(x, y, basis[0], basis[1], basis[2], basis[3], nowMs())
         }
+        requestInvalidate()
     }
 
     fun onPointerMove(x: Float, y: Float) {
@@ -830,6 +967,7 @@ class OpticalSceneController {
             }
         }
         event?.let { onCellChanged?.invoke(it.first, it.second) }
+        requestInvalidate()
     }
 
     fun onPointerUp(x: Float, y: Float, cancelled: Boolean) {
@@ -860,11 +998,13 @@ class OpticalSceneController {
             resetPointerLocked(stopMomentum = false)
         }
         tap?.let { onCellTapped?.invoke(it.first, it.second) }
+        requestInvalidate()
     }
 
     /** 多指落下或手势被系统打断：结束单指手势（保留正在进行的惯性）。 */
     fun onPointerCancel() {
         synchronized(lock) { resetPointerLocked(stopMomentum = false) }
+        requestInvalidate()
     }
 
     // ------------------------------------------------------------------
@@ -876,10 +1016,15 @@ class OpticalSceneController {
         val snapshot: SceneFrameSnapshot
         synchronized(lock) {
             val now = System.nanoTime()
-            val rawDt = if (lastTimeNs == 0L) 0.016 else ((now - lastTimeNs) / 1e9).coerceIn(0.001, 0.05)
+            val wallDt = if (lastTimeNs == 0L) 0.016 else (now - lastTimeNs) / 1e9
             lastTimeNs = now
+            // 仿真步长仍按 0.05 秒封顶（弹簧 / 惯性不能吃大步长）；
+            // 开屏是墙钟动画（NativeSceneFrame：elapsed = time - m_bootStart），
+            // 帧间隔稀疏时不能跟着仿真步长一起被压到 0.05 秒，否则 3.28 秒的开屏会被拉成几十秒。
+            val rawDt = wallDt.coerceIn(0.001, 0.05)
+            val bootDt = wallDt.coerceIn(0.001, 1.0)
             val seconds = rawDt * animationSpeed.coerceIn(0.1f, 4f)
-            advanceLocked(seconds, rawDt)
+            advanceLocked(seconds, bootDt)
             event = pendingCellChange
             pendingCellChange = null
             snapshot = buildFrameLocked(width, height, seconds)
@@ -907,6 +1052,11 @@ class OpticalSceneController {
 
     /** NativeScene::update（非开场镜头）。 */
     private fun advanceLocked(seconds: Double, rawSeconds: Double = seconds) {
+        // 环境量（呼吸 / 扫描时间）只在场景本身有非环境动画时推进：
+        // 画面已经静止时它们原地冻结，重新动起来时不会出现跳变。
+        // 这里刻意不含「相机收敛」：环境冻结后相机还会继续收敛到冻结后的目标，
+        // 否则相机会一直追着呼吸摆动，场景永远停不下来。
+        val envActive = sceneAnimatingLocked()
         if (bootActive) {
             // 开屏是固定 3.28 秒的墙钟动画（NativeSceneFrame：elapsed = time - m_bootStart），
             // 不随「其他动画播放速度」缩放；场景自身的动画仍按 seconds 推进。
@@ -944,7 +1094,8 @@ class OpticalSceneController {
         } else {
             returnAngleStep(actorRotation, seconds, reducedMotion)
         }
-        scanTime += seconds
+        // 扫描时间属于环境量：静止时冻结（扫描波本身靠 scanBlend 衰减收尾，衰减不冻结）。
+        if (envActive) scanTime += seconds
         scanBlend *= exp(-seconds * 3.0)
 
         if (!canBrowseLocked() && (holding || momentum != null)) resetPointerLocked()
@@ -955,16 +1106,7 @@ class OpticalSceneController {
         }
 
         // 详情态：镜头先跟随正在归位的唱片，再把轨道滑向新唱片
-        var focus: ReturningActor? = null
-        if (!reducedMotion && targetDetailMode) {
-            for (index in returning.indices.reversed()) {
-                val candidate = returning[index]
-                if (candidate.returningFromDetail && (candidate.returnY != null || candidate.lift.value > RETURNED_LIFT)) {
-                    focus = candidate
-                    break
-                }
-            }
-        }
+        val focus = focusReturningLocked()
         val previewLane = (focus?.cell?.lane ?: actorLane).toDouble()
         val previewRow = (focus?.cell?.row ?: actorRow).toDouble()
         val liftedLane = focus?.cell?.lane ?: actorLane
@@ -1010,12 +1152,16 @@ class OpticalSceneController {
         // 空闲 2.5 秒后才恢复呼吸；任何交互都会立刻把呼吸压回去
         val idle = !reducedMotion && reveal > 0.0 && !targetDetailMode && detail < 0.01 &&
             actorReturnY == null && !aligningCopy && simTimeSec - lastInteraction > IDLE_DELAY_SECONDS
-        idleGain = lerp(
-            idleGain,
-            if (idle) 1.0 else 0.0,
-            1.0 - exp(-seconds * (if (idle) RATE_IDLE_ON else RATE_IDLE_OFF)),
-        )
-        if (!reducedMotion) breathingPhase += seconds
+        // 呼吸与空闲增益属于环境量：只在场景本身有动画时推进，静止时原地冻结。
+        // 绝不突然把 idleGain 归零，否则重新动起来时画面会跳一下。
+        if (envActive) {
+            idleGain = lerp(
+                idleGain,
+                if (idle) 1.0 else 0.0,
+                1.0 - exp(-seconds * (if (idle) RATE_IDLE_ON else RATE_IDLE_OFF)),
+            )
+            if (!reducedMotion) breathingPhase += seconds
+        }
         pulseGain = lerp(
             pulseGain,
             if (targetDetailMode || actorReturnY != null || aligningCopy) 0.0 else 1.0,
@@ -1149,12 +1295,23 @@ class OpticalSceneController {
         detailAim += up * ((anchorY - 0.5).toFloat() * h / pixelScale)
         cameraAim = cameraAim.lerp(detailAim, detailF)
 
+        val prevEye = eye
+        val prevAim = aim
+        val prevFov = fovDeg
         val desiredEye = cameraAim + direction * distance.toFloat()
         val eyeBlend = if (reducedMotion) 1f else (1.0 - exp(-seconds * RATE_EYE)).toFloat()
         eye = eye.lerp(desiredEye, eyeBlend)
         aim = aim.lerp(cameraAim, eyeBlend)
         val targetFov = (2.0 * atan(viewSpan / (2.0 * distance)) / rad).toFloat()
         fovDeg += (targetFov - fovDeg) * eyeBlend
+        // 相机是否已经收敛：看这一帧眼位 / 注视点 / 视场角实际移动了多少。
+        // 眼位是 Float32：误差小到 ULP 以下后 lerp 不再改变数值（量化停滞），
+        // 只看「误差阈值」会永远卡在停滞点，所以同时看位移。
+        cameraSettled = (eye - prevEye).length() < CAMERA_MOVE_EPS &&
+            (aim - prevAim).length() < CAMERA_MOVE_EPS &&
+            abs(fovDeg - prevFov) < CAMERA_MOVE_EPS &&
+            (eye - desiredEye).length() < CAMERA_EPS &&
+            (aim - cameraAim).length() < CAMERA_EPS
 
         val renderedDistance = (eye - aim).length()
         val bgTheme = themeWave.background(simTimeSec)
@@ -1369,6 +1526,132 @@ class OpticalSceneController {
             heroActors = heroActors,
         )
     }
+
+    // ------------------------------------------------------------------
+    // 按需渲染：活动判定
+    // ------------------------------------------------------------------
+
+    /**
+     * 场景是否还有「非环境」动画在跑（调用方持有 [lock]）。
+     *
+     * 逐条对应会改变画面的路径：
+     *  - 开屏时间轴 [bootActive]
+     *  - 手指按下 / 拖拽 [captured]、惯性滑行 [momentum]
+     *  - 唱片自转 [isPlaying] && [discRotationEnabled]
+     *  - 主题波 [themeWave]
+     *  - 选中涟漪 [pulses]
+     *  - 扫描波衰减 [scanBlend]
+     *  - 解密时间轴与清晰度衰减 [decryption]
+     *  - 归位卡片 [returning]、主体归位保持 [actorReturnY]
+     *  - 详情态唱片旋转 [actorRotation] / [targetRotation]
+     *  - 脉冲增益 [pulseGain]
+     *  - 入场位移 [reveal]、详情过渡 [detail]
+     *  - 弹簧收敛（轨道 / 肩部 / 栏焦点 / 主体抬升）、所在栏抬升、相机收敛
+     *
+     * 呼吸（[breathingPhase] / [idleGain]）与 [scanTime] 属于环境效果，不计入：
+     * 它们在画面静止时被原地冻结（见 [advanceLocked]），所以画面能真正停住。
+     */
+    private fun sceneAnimatingLocked(): Boolean {
+        if (bootActive) return true
+        if (captured) return true
+        if (momentum != null) return true
+        if (isPlaying && discRotationEnabled) return true
+        if (!themeWave.settled(simTimeSec)) return true
+        if (pulses.isNotEmpty()) return true
+        if (scanBlend > SCAN_BLEND_EPS) return true
+        if (decryption.moving) return true
+        if (returning.isNotEmpty()) return true
+        if (actorReturnY != null) return true
+        if (abs(actorRotation - targetRotation) > CONVERGED) return true
+        if (abs(pulseGain - pulseGainTargetLocked()) > PULSE_GAIN_EPS) return true
+        if (abs(reveal - 1.0) > CONVERGED) return true
+        if (abs(detail - detailTargetLocked()) > DETAIL_EPS) return true
+        if (!springsSettledLocked()) return true
+        if (!laneLiftsSettledLocked()) return true
+        return false
+    }
+
+    /**
+     * 场景是否还需要出下一帧。
+     *
+     * 除了自身动画，相机（眼位 / 注视点 / 视场角）也必须收敛到位：
+     * 环境量冻结后相机会继续收敛到冻结后的目标，收敛完才算真正静止。
+     */
+    private fun sceneActiveLocked(): Boolean = sceneAnimatingLocked() || !cameraSettled
+
+    /** 详情态镜头跟随的归位卡片（[advanceLocked] 与收敛判定共用同一判定）。 */
+    private fun focusReturningLocked(): ReturningActor? {
+        if (reducedMotion || !targetDetailMode) return null
+        for (index in returning.indices.reversed()) {
+            val candidate = returning[index]
+            if (candidate.returningFromDetail &&
+                (candidate.returnY != null || candidate.lift.value > RETURNED_LIFT)
+            ) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    /** 轨道 / 肩部 / 栏焦点 / 主体抬升是否都已收敛到目标。 */
+    private fun springsSettledLocked(): Boolean {
+        val laneTarget = (actorLane - 2) * LANE_PITCH.toDouble()
+        val rowTarget = -2.17 - (actorRow - 15.5) * ROW_PITCH.toDouble()
+        if (abs(columnCamera.value - laneTarget) > CONVERGED) return false
+        if (abs(columnCamera.velocity) > CONVERGED) return false
+        if (abs(rail.value - rowTarget) > CONVERGED) return false
+        if (abs(rail.velocity) > CONVERGED) return false
+        val focus = focusReturningLocked()
+        val previewRow = (focus?.cell?.row ?: actorRow).toDouble()
+        val previewLane = (focus?.cell?.lane ?: actorLane).toDouble()
+        if (abs(shoulder.value - previewRow) > CONVERGED) return false
+        if (abs(shoulder.velocity) > CONVERGED) return false
+        if (abs(laneFocus.value - previewLane) > CONVERGED) return false
+        if (abs(laneFocus.velocity) > CONVERGED) return false
+        if (abs(actorLift.value - actorLiftTargetLocked()) > CONVERGED) return false
+        if (abs(actorLift.velocity) > CONVERGED) return false
+        return true
+    }
+
+    /** 所在栏抬升是否已收敛（抬起的栏 0.28，其余 0）。 */
+    private fun laneLiftsSettledLocked(): Boolean {
+        val lifted = focusReturningLocked()?.cell?.lane ?: actorLane
+        for ((lane, value) in laneLifts) {
+            val target = if (lane == lifted) LANE_LIFT else 0.0
+            if (abs(value - target) > CONVERGED) return false
+        }
+        return true
+    }
+
+    /** 主体抬升目标（与 [advanceLocked] 同一判定）。 */
+    private fun actorLiftTargetLocked(): Double {
+        val detailColumnX = (actorLane - 2) * LANE_PITCH.toDouble()
+        val detailRailZ = -2.17 - (actorRow - 15.5) * ROW_PITCH.toDouble()
+        val waitingToExtract = !reducedMotion && (focusReturningLocked() != null ||
+            abs(columnCamera.value - detailColumnX) > 0.9 || abs(rail.value - detailRailZ) > 0.45)
+        if (targetDetailMode) return if (waitingToExtract) 0.0 else DETAIL_LIFT
+        val aligning = returning.any {
+            it.returnY != null && it.cell.lane == actorLane && abs(it.cell.row - actorRow) < 5
+        }
+        return if (aligning) 0.0 else PREVIEW_LIFT
+    }
+
+    /** 详情过渡目标（与 [advanceLocked] 的 cameraTarget 同一判定）。 */
+    private fun detailTargetLocked(): Double {
+        val detailColumnX = (actorLane - 2) * LANE_PITCH.toDouble()
+        val detailRailZ = -2.17 - (actorRow - 15.5) * ROW_PITCH.toDouble()
+        val waitingToExtract = !reducedMotion && (focusReturningLocked() != null ||
+            abs(columnCamera.value - detailColumnX) > 0.9 || abs(rail.value - detailRailZ) > 0.45)
+        return when {
+            targetDetailMode -> if (waitingToExtract) 0.0 else smooth((actorLift.value - 0.8) / 2.4)
+            actorReturnY != null -> detail
+            else -> smooth((actorLift.value - PREVIEW_LIFT) / (DETAIL_LIFT - PREVIEW_LIFT))
+        }
+    }
+
+    /** 脉冲增益目标（与 [advanceLocked] 同一判定）。 */
+    private fun pulseGainTargetLocked(): Double =
+        if (targetDetailMode || actorReturnY != null || returning.any { it.returnY != null }) 0.0 else 1.0
 
     // ------------------------------------------------------------------
     // 内部工具

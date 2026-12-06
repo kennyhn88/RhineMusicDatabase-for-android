@@ -291,4 +291,148 @@ class OpticalSceneControllerTest {
         controller.onPointerUp(720f, 1280f, cancelled = false)
         assertEquals("冻结期间点击不应被拾取", 0, taps)
     }
+
+    // ------------------------------------------------------------------
+    // 按需渲染：needsFrame() 与失效通知
+    // ------------------------------------------------------------------
+
+    /** 模拟真实渲染循环：连续出帧直到场景静止（相机收敛必须靠真实帧推进）。 */
+    private fun OpticalSceneController.renderUntilStill(maxFrames: Int = 4000): Int {
+        var frames = 0
+        while (frames < maxFrames && needsFrame()) {
+            stepAndBuildFrame(1440, 2560)
+            frames++
+        }
+        return frames
+    }
+
+    /** 场景完全静止：入场结束、所有弹簧 / 过渡收敛，并出帧到相机也收敛到位。 */
+    private fun OpticalSceneController.settleStill() {
+        settleEntry()
+        fastForwardForTest(6.0)
+        stepAndBuildFrame(1440, 2560)
+        renderUntilStill()
+    }
+
+    @Test
+    fun stillSceneNeedsNoMoreFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        assertFalse("完全静止的场景不应再请求下一帧", controller.needsFrame())
+    }
+
+    @Test
+    fun bootTimelineKeepsRequestingFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.startBoot()
+        controller.fastForwardForTest(1.0)
+        controller.stepAndBuildFrame(1440, 2560)
+        assertTrue("开屏时间轴运行期间必须持续出帧", controller.needsFrame())
+    }
+
+    @Test
+    fun playingDiscKeepsRequestingFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        assertFalse(controller.needsFrame())
+        controller.isPlaying = true
+        assertTrue("唱片在转时必须持续出帧", controller.needsFrame())
+        controller.isPlaying = false
+        controller.discRotationEnabled = false
+        assertFalse("唱片不再转动后可以停帧", controller.needsFrame())
+    }
+
+    @Test
+    fun pointerInteractionKeepsRequestingFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        assertFalse(controller.needsFrame())
+        controller.onPointerDown(720f, 1280f)
+        assertTrue("指针按下期间必须持续出帧", controller.needsFrame())
+        controller.onPointerCancel()
+        controller.fastForwardForTest(3.0)
+        controller.stepAndBuildFrame(1440, 2560)
+        controller.renderUntilStill()
+        assertFalse("手势结束后应收敛到静止", controller.needsFrame())
+    }
+
+    @Test
+    fun unconvergedSpringKeepsRequestingFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        assertFalse(controller.needsFrame())
+        controller.selectTrack(5)
+        assertTrue("换格后弹簧尚未收敛，必须持续出帧", controller.needsFrame())
+    }
+
+    @Test
+    fun detailTransitionKeepsRequestingFrames() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        controller.targetDetailMode = true
+        assertTrue("详情页过渡期间必须持续出帧", controller.needsFrame())
+        controller.fastForwardForTest(6.0)
+        controller.stepAndBuildFrame(1440, 2560)
+        controller.renderUntilStill()
+        assertFalse("详情过渡收敛后可以停帧", controller.needsFrame())
+    }
+
+    @Test
+    fun stillSceneFreezesAmbientBreathing() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        val first = controller.stepAndBuildFrame(1440, 2560).heroActors.first { it.isSelected }.model.m
+        val second = controller.stepAndBuildFrame(1440, 2560).heroActors.first { it.isSelected }.model.m
+        // 静止时环境量（呼吸 / 扫描时间）被冻结：主体位置一帧不动。
+        assertEquals(first[12].toDouble(), second[12].toDouble(), 1e-6)
+        assertEquals(first[13].toDouble(), second[13].toDouble(), 1e-6)
+        assertEquals(first[14].toDouble(), second[14].toDouble(), 1e-6)
+    }
+
+    @Test
+    fun ambientFreezeDoesNotJumpWhenSceneResumes() {
+        val controller = controllerWith("a" to 30)
+        controller.settleStill()
+        val still = controller.stepAndBuildFrame(1440, 2560).heroActors.first { it.isSelected }.model.m[13]
+        // 重新交互：环境量从冻结值继续，不会突然归零造成跳变。
+        controller.onPointerDown(720f, 1280f)
+        val resumed = controller.stepAndBuildFrame(1440, 2560).heroActors.first { it.isSelected }.model.m[13]
+        assertTrue("恢复动画时主体不应跳变（实际位移 ${still - resumed}）", abs(still - resumed) < 0.05f)
+        controller.onPointerCancel()
+    }
+
+    @Test
+    fun sceneEntryPointsRequestRedraw() {
+        val controller = controllerWith("a" to 30)
+        var invalidations = 0
+        controller.onInvalidate = { invalidations++ }
+        fun assertInvalidated(name: String, block: () -> Unit) {
+            val before = invalidations
+            block()
+            assertTrue("$name 必须请求重绘", invalidations > before)
+        }
+        assertInvalidated("syncColumns") {
+            controller.syncColumns(listOf(SceneColumnSpec("a", "a", 30), SceneColumnSpec("b", "b", 20)), "b")
+        }
+        assertInvalidated("selectTrack") { controller.selectTrack(3) }
+        assertInvalidated("stepTrack") { controller.stepTrack(1) }
+        assertInvalidated("isPlaying") { controller.isPlaying = true }
+        assertInvalidated("targetDarkTheme") { controller.targetDarkTheme = false }
+        assertInvalidated("targetDetailMode") { controller.targetDetailMode = true }
+        assertInvalidated("panelTopRatio") { controller.panelTopRatio = 0.4f }
+        assertInvalidated("detailScope") { controller.detailScope = CdDetailScope.SELECTED_ONLY }
+        assertInvalidated("discRotationEnabled") { controller.discRotationEnabled = false }
+        assertInvalidated("reducedMotion") { controller.reducedMotion = true }
+        assertInvalidated("animationSpeed") { controller.animationSpeed = 0.5f }
+        assertInvalidated("cdRotationSpeed") { controller.cdRotationSpeed = 2f }
+        assertInvalidated("trackCount") { controller.trackCount = 30 }
+        assertInvalidated("startBoot") { controller.startBoot() }
+        assertInvalidated("skipBoot") { controller.skipBoot() }
+        assertInvalidated("toggleTheme") { controller.toggleTheme() }
+        assertInvalidated("setThemeDark") { controller.setThemeDark(!controller.targetDarkTheme) }
+        assertInvalidated("onPointerDown") { controller.onPointerDown(720f, 1280f) }
+        assertInvalidated("onPointerMove") { controller.onPointerMove(730f, 1280f) }
+        assertInvalidated("onPointerUp") { controller.onPointerUp(730f, 1280f, cancelled = false) }
+        assertInvalidated("onPointerCancel") { controller.onPointerCancel() }
+    }
 }

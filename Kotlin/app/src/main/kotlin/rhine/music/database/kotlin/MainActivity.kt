@@ -41,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,6 +63,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import rhine.music.database.kotlin.audio.RhineAudioPlayer
+import rhine.music.database.kotlin.audio.RhineMediaService
 import rhine.music.database.kotlin.audio.UiSoundFeedback
 import rhine.music.database.kotlin.data.LyricOffsetStore
 import rhine.music.database.kotlin.data.LyricsCacheStore
@@ -135,9 +135,27 @@ import rhine.music.database.kotlin.ui.buildArchiveTabs
 import kotlin.random.Random
 
 class MainActivity : ComponentActivity() {
+    /** 3D 机架视图（由 Compose 树注册）：随界面生命周期暂停 / 恢复渲染线程。 */
+    private var archiveGlView: OpticalArchiveGlView? = null
+
+    /** 界面是否处于前台（onResume 之后、onPause 之前）；后台时轮询循环据此休眠。 */
+    @Volatile
+    private var uiResumed = false
+
+    internal fun attachArchiveGlView(view: OpticalArchiveGlView?) {
+        archiveGlView = view
+    }
+
+    internal val isUiResumed: Boolean get() = uiResumed
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // 「启动时不要默认继续播放」：是否算启动要等旧界面实例销毁后才能判定，
+        // 判定放在 RhineDatabaseApp 的启动 effect 里（先建后拆的顺序下 onCreate 会早于旧实例的 onDestroy）。
+        val liveBefore = uiLiveInstances
+        uiLiveInstances = liveBefore + 1
+        Log.i("RhineStartup", "onCreate liveBefore=$liveBefore live=$uiLiveInstances")
         val regularTf = android.graphics.Typeface.createFromAsset(assets, "RhineMiSans-regular.otf")
         val demiboldTf = android.graphics.Typeface.createFromAsset(assets, "RhineMiSans-demibold.otf")
         val boldTf = android.graphics.Typeface.createFromAsset(assets, "RhineMiSans-bold.otf")
@@ -150,6 +168,46 @@ class MainActivity : ComponentActivity() {
         setContent {
             RhineDatabaseApp(fonts = fonts)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiResumed = true
+        archiveGlView?.onResume()
+    }
+
+    override fun onPause() {
+        uiResumed = false
+        // 后台不再渲染 3D 机架：GLSurfaceView 暂停渲染线程，回到前台再恢复。
+        archiveGlView?.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        Log.i("RhineStartup", "onDestroy changing=$isChangingConfigurations")
+        if (!isChangingConfigurations) {
+            uiLiveInstances = (uiLiveInstances - 1).coerceAtLeast(0)
+            uiDestroyedAtMs = System.currentTimeMillis()
+            uiDestroyWasConfigChange = false
+        } else {
+            uiDestroyWasConfigChange = true
+        }
+        archiveGlView = null
+        super.onDestroy()
+    }
+
+    internal companion object {
+        /** 进程内存活的界面实例数（判断这次算不算「启动」）。 */
+        @Volatile
+        var uiLiveInstances = 0
+
+        /** 界面最近一次被真正销毁的时刻（毫秒）；与服务的「准备播放」时刻比较。 */
+        @Volatile
+        var uiDestroyedAtMs = 0L
+
+        /** 最近一次销毁是否只是配置变更（旋转等）：配置变更不算「退出界面」。 */
+        @Volatile
+        var uiDestroyWasConfigChange = false
     }
 }
 
@@ -240,9 +298,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     var customColumnKey by remember { mutableStateOf("") }
     var customColumnTitle by remember { mutableStateOf("") }
     var customColumnSeq by remember { mutableIntStateOf(0) }
-    val sceneColumns = remember { mutableStateListOf<SceneColumn>() }
     var activeColumnKey by remember { mutableStateOf("") }
-    var sceneColumnPlatform by remember { mutableStateOf(settings.platform) }
     var sirenCatalog by remember { mutableStateOf<List<MusicTrack>>(emptyList()) }
     var localTracks by remember { mutableStateOf<List<MusicTrack>>(emptyList()) }
 
@@ -317,6 +373,8 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     var rackCdCount by remember { mutableIntStateOf(0) }
     var settingsBanner by remember { mutableStateOf("") }
     var showInitOverlay by remember { mutableStateOf(settings.startupAnimation) }
+    /** GL 上下文重建清空封面纹理后的代数：变化时把可见封面重新预取一遍。 */
+    var coverGeneration by remember { mutableIntStateOf(0) }
     var cacheSummaryText by remember { mutableStateOf("统计本地封面与临时缓存中…") }
     var audioCacheBytes by remember { mutableLongStateOf(0L) }
     var updateStatus by remember { mutableStateOf("") }
@@ -451,28 +509,9 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     }
 
     // 所有 6 大平台均严格尊重用户「04 资料库显示」各栏选择（每日推荐/雷达歌单等不会因切平台而重置）
-    val archiveTracks = remember(
-        settings.platform,
-        activeArchiveTab,
-        neteaseDailyTracks,
-        neteaseRadarTracks,
-        neteaseMyPlaylistTracks,
-        neteaseSubPlaylistTracks,
-        neteaseAlbumTracks,
-        neteaseLikedTracks,
-        qqHotTracks,
-        qqSurgeTracks,
-        kugouHotTracks,
-        kugouSurgeTracks,
-        bodianHotTracks,
-        bodianNewTracks,
-        onlineSearchResults,
-        customPlaylistTracks,
-        sirenCatalog,
-        localTracks,
-    ) {
+    fun tracksForTab(tab: ArchiveTabSlot): List<MusicTrack> {
         if (settings.platform == MusicPlatform.LOCAL) {
-            localTracks.ifEmpty {
+            return localTracks.ifEmpty {
                 listOf(
                     MusicTrack(
                         id = "local-empty",
@@ -483,13 +522,11 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
                     ),
                 )
             }
-        } else if (customPlaylistTracks.isNotEmpty() && activeArchiveTab.key != ArchiveSlotKey.SEARCH) {
-            customPlaylistTracks
         } else {
-            when (settings.platform) {
+            return when (settings.platform) {
                 MusicPlatform.SIREN -> {
                     val base = sirenCatalog
-                    when (activeArchiveTab.key) {
+                    when (tab.key) {
                         ArchiveSlotKey.LANE2 -> base.take(30)
                         ArchiveSlotKey.LANE3 -> sliceLoop(base, 30, 30)
                         ArchiveSlotKey.LIKED -> sliceLoop(base, 60, 30)
@@ -499,7 +536,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
                 }
                 MusicPlatform.NETEASE -> {
                     val base = neteaseDailyTracks
-                    when (activeArchiveTab.dataSource) {
+                    when (tab.dataSource) {
                         "liked" -> neteaseLikedTracks.ifEmpty { base }
                         "daily" -> base
                         "my_playlists" -> neteaseMyPlaylistTracks.ifEmpty { base }
@@ -512,7 +549,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
                 }
                 MusicPlatform.QQ -> {
                     val base = qqHotTracks
-                    when (activeArchiveTab.dataSource) {
+                    when (tab.dataSource) {
                         "radar", "sub_playlists" -> qqSurgeTracks.ifEmpty { base }
                         "search" -> onlineSearchResults.ifEmpty { base }
                         else -> base
@@ -520,7 +557,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
                 }
                 MusicPlatform.KUGOU -> {
                     val base = kugouHotTracks
-                    when (activeArchiveTab.dataSource) {
+                    when (tab.dataSource) {
                         "radar", "sub_playlists" -> kugouSurgeTracks.ifEmpty { base }
                         "search" -> onlineSearchResults.ifEmpty { base }
                         else -> base
@@ -528,7 +565,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
                 }
                 MusicPlatform.BODIAN -> {
                     val base = bodianHotTracks
-                    when (activeArchiveTab.dataSource) {
+                    when (tab.dataSource) {
                         "radar", "sub_playlists" -> bodianNewTracks.ifEmpty { base }
                         "search" -> onlineSearchResults.ifEmpty { base }
                         else -> base
@@ -551,6 +588,37 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     } else {
         activeArchiveTab.title + " · " + settings.platform.displayName
     }
+    // 列表：本地平台永远显示本地曲目；自定义歌单打开时显示歌单内容，否则显示当前选项的曲目。
+    val archiveTracks = if (settings.platform != MusicPlatform.LOCAL && isCustomColumn) {
+        customPlaylistTracks
+    } else {
+        tracksForTab(activeArchiveTab)
+    }
+    // 3D 场景栏位：资料库每个可见选项固定对应一栏（按 Qt 栏号排序：搜索 0 / 喜欢 1 / 每日 2 / 雷达 3 / 专辑 4），
+    // 自定义歌单作为额外一栏追加在末尾。切换选项时镜头移到该选项的栏，不再是「访问过才有栏」。
+    val sceneColumns: List<SceneColumn> = buildList {
+        visibleArchiveTabs.sortedBy { it.key.archiveLane }.forEach { tab ->
+            add(
+                SceneColumn(
+                    key = "tab:" + settings.platform.id + ":" + tab.key,
+                    title = tab.title + " · " + settings.platform.displayName,
+                    tracks = tracksForTab(tab),
+                    tabKey = tab.key,
+                ),
+            )
+        }
+        if (isCustomColumn) {
+            add(
+                SceneColumn(
+                    key = currentColumnKey,
+                    title = currentColumnTitle,
+                    tracks = customPlaylistTracks,
+                    tabKey = null,
+                ),
+            )
+        }
+    }
+    val columnSpecs = sceneColumns.map { SceneColumnSpec(it.key, it.title, it.tracks.size) }
 
     val discoverPlaylists = remember(
         settings.platform,
@@ -1356,6 +1424,34 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     }
 
     val liveArchiveTracks by rememberUpdatedState(archiveTracks)
+    val liveSceneColumns by rememberUpdatedState(sceneColumns)
+
+    // 拖动 3D 场景时每跨一格都会回调一次：曲目解析（网络）与封面预取都推迟到停手后，
+    // 否则快速划过几栏会连续发起几十次解析与几十轮纹理上传，主线程与 GL 线程都会被拖住。
+    val scrollSettleJob = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var lastSelectionSoundAt by remember { mutableLongStateOf(0L) }
+
+    fun playSelectionThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastSelectionSoundAt < 70L) return
+        lastSelectionSoundAt = now
+        uiSounds.playSelection()
+    }
+
+    fun scheduleScrollSettleLoad() {
+        scrollSettleJob.value?.cancel()
+        scrollSettleJob.value = scope.launch {
+            delay(160L)
+            if (controller.isUserScrolling) delay(200L)
+            if (controller.isUserScrolling) return@launch
+            val column = liveSceneColumns.firstOrNull { it.key == activeColumnKey }
+            if (column != null) {
+                loadAndPlayTrack(selectedIdx, autoPlay = false, overrideList = column.tracks)
+            } else {
+                loadAndPlayTrack(selectedIdx, autoPlay = false)
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         uiSounds.preload()
@@ -1390,21 +1486,19 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
             }
         }
         controller.onCellChanged = { key, idx ->
-            val column = sceneColumns.firstOrNull { it.key == key }
+            val column = liveSceneColumns.firstOrNull { it.key == key }
             if (key != activeColumnKey && column != null) {
                 switchToColumn(column)
-                selectedIdx = idx
-                uiSounds.playSelection()
-                loadAndPlayTrack(idx, autoPlay = false, overrideList = column.tracks)
-            } else {
-                selectedIdx = idx
-                uiSounds.playSelection()
-                loadAndPlayTrack(idx, autoPlay = false)
             }
+            selectedIdx = idx
+            playSelectionThrottled()
+            // 曲目解析推迟到停手后：拖动时每跨一格都解析一次会把网络与主线程都拖住。
+            scheduleScrollSettleLoad()
         }
         controller.onCellTapped = { key, idx ->
-            val column = sceneColumns.firstOrNull { it.key == key }
+            val column = liveSceneColumns.firstOrNull { it.key == key }
             if (column != null) {
+                scrollSettleJob.value?.cancel()
                 if (key != activeColumnKey) switchToColumn(column)
                 selectedIdx = idx
                 uiSounds.playSelection()
@@ -1436,6 +1530,24 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
         audioPlayer.configureAudioCache(settings.audioCacheLimitMb)
     }
 
+    // 启动时不续播：媒体服务里若还留着「界面关闭之前就在播」的播放，立即停掉（带淡出）。
+    // 界面关闭后由通知栏新起的播放不动。
+    LaunchedEffect(Unit) {
+        // 「先建后拆」的启动顺序（任务被清掉后重建、系统替换界面）下，旧实例的 onDestroy
+        // 发生在本次 onCreate 之后：销毁时刻要等它跑完才写进 uiDestroyedAtMs，所以先等一拍。
+        delay(400L)
+        val live = MainActivity.uiLiveInstances
+        val configChange = MainActivity.uiDestroyWasConfigChange
+        Log.i("RhineStartup", "effect live=$live configChange=$configChange destroyedAt=${MainActivity.uiDestroyedAtMs}")
+        // 还有别的界面实例在跑（不是启动）；只是旋转 / 配置变更（不算退出界面）。
+        if (live > 1 || configChange) return@LaunchedEffect
+        if (RhineMediaService.pauseLegacyPlayback(MainActivity.uiDestroyedAtMs)) {
+            delay(260L)
+            isPlaying = false
+            controller.isPlaying = false
+        }
+    }
+
     LaunchedEffect(Unit) {
         val restored = sessionStore.load()
         if (restored != null && restored.tracks.isNotEmpty()) {
@@ -1455,9 +1567,7 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
             lyricMessage = if (currentLyricDoc.lines.isEmpty()) "暂无歌词 / 纯音乐" else null
             lyricOffsetMs = lyricOffsetStore.get(track.cacheKey)
             glViewRef?.renderer?.setActiveLabel(track.title, track.artist, "MUSIC", track.id)
-            if (restored.wasPlaying && track.platform == MusicPlatform.LOCAL) {
-                loadAndPlayTrack(idx, autoPlay = true, overrideList = list)
-            }
+            // 启动时不续播：这里只重建队列、选中项与封面/歌词，播放一律留给用户点播放键。
         }
         if (settings.checkUpdateOnStartup) {
             checkForUpdate(silent = true)
@@ -1489,39 +1599,24 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
         }
     }
 
-    LaunchedEffect(currentColumnKey, archiveTracks, selectedIdx) {
-        if (sceneColumnPlatform != settings.platform) {
-            sceneColumnPlatform = settings.platform
-            sceneColumns.clear()
-        }
-        val column = SceneColumn(
-            key = currentColumnKey,
-            title = currentColumnTitle,
-            tracks = archiveTracks,
-            tabKey = if (isCustomColumn) null else activeArchiveTab.key,
-        )
-        val existing = sceneColumns.indexOfFirst { it.key == currentColumnKey }
-        if (existing >= 0) sceneColumns[existing] = column else sceneColumns.add(column)
-        while (sceneColumns.size > 8) {
-            val drop = sceneColumns.firstOrNull { it.key != currentColumnKey } ?: break
-            sceneColumns.remove(drop)
-        }
+    LaunchedEffect(columnSpecs, currentColumnKey, selectedIdx, coverGeneration) {
         activeColumnKey = currentColumnKey
-        controller.syncColumns(
-            sceneColumns.map { SceneColumnSpec(it.key, it.title, it.tracks.size) },
-            activeColumnKey,
-        )
+        controller.syncColumns(columnSpecs, currentColumnKey)
         if (!controller.isUserScrolling) {
             controller.selectTrack(selectedIdx)
         }
+        // 预取推迟到选区稳定后：拖动时每跨一格都会重启本 effect，不推迟的话
+        // 一次快速划过会连续预取几十轮封面与标签。
+        delay(120L)
         // 当前栏：左 4 右 10 邻卡封面
-        if (archiveTracks.isNotEmpty()) {
+        val active = sceneColumns.firstOrNull { it.key == currentColumnKey }
+        if (active != null && active.tracks.isNotEmpty()) {
             for (delta in OpticalSceneController.HERO_MIN..OpticalSceneController.HERO_MAX) {
-                val idx = ((selectedIdx + delta) % archiveTracks.size + archiveTracks.size) % archiveTracks.size
-                prefetchCoverForColumn(currentColumnKey, idx, archiveTracks[idx])
+                val idx = ((selectedIdx + delta) % active.tracks.size + active.tracks.size) % active.tracks.size
+                prefetchCoverForColumn(active.key, idx, active.tracks[idx])
             }
         }
-        // 其它栏：缩小窗口预取，旧歌单留在原栏时也有封面
+        // 其它栏：缩小窗口预取，保证每个选项的栏都有封面
         for (other in sceneColumns) {
             if (other.key == currentColumnKey || other.tracks.isEmpty()) continue
             val focus = selectedIdx.coerceIn(0, other.tracks.lastIndex)
@@ -1548,17 +1643,23 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
     }
 
     LaunchedEffect(isPlaying, isDetail, settings.showPerformanceHud) {
+        val activity = context as? MainActivity
         while (true) {
-            val renderer = glViewRef?.renderer
-            fps = renderer?.currentFps ?: 0
-            renderWidth = renderer?.lastRenderWidth ?: 0
-            renderHeight = renderer?.lastRenderHeight ?: 0
-            heroCdCount = renderer?.lastHeroCount ?: 1
-            rackCdCount = renderer?.lastRackCount ?: 0
-            positionMs = audioPlayer.currentPositionMs
-            durationMs = audioPlayer.durationMs
-            currentIsCached = audioPlayer.isCurrentCached()
-            delay(if (isPlaying || isDetail || settings.showPerformanceHud) 250L else 500L)
+            // 后台不再轮询渲染器与播放进度，省掉无意义的唤醒。
+            if (activity?.isUiResumed != false) {
+                val renderer = glViewRef?.renderer
+                fps = renderer?.currentFps ?: 0
+                renderWidth = renderer?.lastRenderWidth ?: 0
+                renderHeight = renderer?.lastRenderHeight ?: 0
+                heroCdCount = renderer?.lastHeroCount ?: 1
+                rackCdCount = renderer?.lastRackCount ?: 0
+                positionMs = audioPlayer.currentPositionMs
+                durationMs = audioPlayer.durationMs
+                currentIsCached = audioPlayer.isCurrentCached()
+                // GL 上下文重建后封面纹理全部失效：让预取 effect 重跑一遍。
+                if (renderer?.consumeCoverTexturesLost() == true) coverGeneration++
+            }
+            delay(if (isPlaying || isDetail || settings.showPerformanceHud) 250L else 1000L)
         }
     }
 
@@ -1642,7 +1743,12 @@ private fun RhineDatabaseApp(fonts: RhineFonts) {
             .background(colors.paper),
     ) {
         AndroidView(
-            factory = { ctx -> OpticalArchiveGlView(ctx, controller).also { glViewRef = it } },
+            factory = { ctx ->
+                OpticalArchiveGlView(ctx, controller).also {
+                    glViewRef = it
+                    (ctx as? MainActivity)?.attachArchiveGlView(it)
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -2221,8 +2327,8 @@ private fun SettingsTabHost(
     val renderScaleSteps = listOf(50, 60, 75, 85, 90, 100)
     val versionName = runCatching {
         @Suppress("DEPRECATION")
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "V1.1.2"
-    }.getOrDefault("V1.1.2")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "V1.1.4"
+    }.getOrDefault("V1.1.4")
     SettingsScreen(
         colors = colors,
         fonts = fonts,

@@ -37,6 +37,10 @@ class OpticalArchiveRenderer(
 ) : GLSurfaceView.Renderer {
     companion object {
         private const val TAG = "RhineOpticalGLES3"
+
+        /** 每帧最多上传的封面 / 标签纹理数：把切换栏位时的纹理洪峰摊到后面几帧。 */
+        private const val MAX_COVER_UPLOADS_PER_FRAME = 2
+        private const val MAX_LABEL_UPLOADS_PER_FRAME = 2
         private const val FLOATS_PER_VERTEX = 8
         private const val VERTEX_STRIDE_BYTES = FLOATS_PER_VERTEX * 4
         private const val FLOATS_PER_INSTANCE = 20
@@ -49,26 +53,83 @@ class OpticalArchiveRenderer(
         private const val ACTIVE_LABEL_ID = -1
     }
 
-    @Volatile
-    var renderScalePercent: Int = 85
-
-    @Volatile
-    var aaMode: AaMode = AaMode.OFF
-
-    @Volatile
-    var aaScalePercent: Int = 125
-
-    /** FSR 的 RCAS 锐化强度（百分比）。 */
-    @Volatile
-    var fsrSharpnessPercent: Int = 50
+    // ------------------------------------------------------------------
+    // 按需渲染：重绘请求
+    // ------------------------------------------------------------------
 
     /**
-     * 渲染剖析开关：开启后在每个绘制段后调用 glFinish()，把每段的
-     * 「CPU 提交」与「等待 GPU 完成」拆开计时，每 30 帧往 logcat 输出一行汇总。
-     * glFinish 会明显拖慢帧率，只在测量时打开。
+     * 请求重绘的回调（视图注册为 GLSurfaceView.requestRender()）。
+     * 可从任意线程调用；这里保证不抛异常、不阻塞。
      */
     @Volatile
-    var profilingEnabled: Boolean = false
+    var onInvalidate: (() -> Unit)? = null
+
+    /** 触发一次重绘：封面 / 标签是异步到达的，不触发就会出现「封面不刷新」。 */
+    private fun requestRedraw() {
+        val callback = onInvalidate ?: return
+        runCatching { callback() }
+    }
+
+    // ------------------------------------------------------------------
+    // 渲染设置项：改动后必须重绘一帧才生效（视图按需渲染，不会有「下一帧」兜底）。
+    // ------------------------------------------------------------------
+
+    @Volatile
+    private var renderScalePercentState: Int = 85
+
+    /** 渲染分辨率倍率（百分比）。 */
+    var renderScalePercent: Int
+        get() = renderScalePercentState
+        set(value) {
+            renderScalePercentState = value
+            requestRedraw()
+        }
+
+    @Volatile
+    private var aaModeState: AaMode = AaMode.OFF
+
+    /** 抗锯齿模式（OFF / FXAA / SSAA / TAA / FSR）。 */
+    var aaMode: AaMode
+        get() = aaModeState
+        set(value) {
+            aaModeState = value
+            requestRedraw()
+        }
+
+    @Volatile
+    private var aaScalePercentState: Int = 125
+
+    /** SSAA 倍率（百分比）。 */
+    var aaScalePercent: Int
+        get() = aaScalePercentState
+        set(value) {
+            aaScalePercentState = value
+            requestRedraw()
+        }
+
+    @Volatile
+    private var fsrSharpnessPercentState: Int = 50
+
+    /** FSR 的 RCAS 锐化强度（百分比）。 */
+    var fsrSharpnessPercent: Int
+        get() = fsrSharpnessPercentState
+        set(value) {
+            fsrSharpnessPercentState = value
+            requestRedraw()
+        }
+
+    @Volatile
+    private var profilingEnabledState: Boolean = false
+
+    /** 渲染剖析开关：开启后在每个绘制段后调用 glFinish()，把每段的
+     * 「CPU 提交」与「等待 GPU 完成」拆开计时，每 30 帧往 logcat 输出一行汇总。
+     * glFinish 会明显拖慢帧率，只在测量时打开。 */
+    var profilingEnabled: Boolean
+        get() = profilingEnabledState
+        set(value) {
+            profilingEnabledState = value
+            requestRedraw()
+        }
 
     /** 最近一次剖析汇总，供界面读取。 */
     @Volatile
@@ -83,10 +144,26 @@ class OpticalArchiveRenderer(
     private var profileLastFrameAt = 0L
 
     @Volatile
-    var archiveMaskAlpha: Float = 0.50f
+    private var archiveMaskAlphaState: Float = 0.50f
+
+    /** 归档遮罩透明度。 */
+    var archiveMaskAlpha: Float
+        get() = archiveMaskAlphaState
+        set(value) {
+            archiveMaskAlphaState = value
+            requestRedraw()
+        }
 
     @Volatile
-    var vsyncEnabled: Boolean = true
+    private var vsyncEnabledState: Boolean = true
+
+    /** 垂直同步开关。 */
+    var vsyncEnabled: Boolean
+        get() = vsyncEnabledState
+        set(value) {
+            vsyncEnabledState = value
+            requestRedraw()
+        }
 
     private var appliedVsync: Boolean? = null
 
@@ -150,6 +227,7 @@ class OpticalArchiveRenderer(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Int>): Boolean {
             if (size > 64) {
                 GLES30.glDeleteTextures(1, intArrayOf(eldest.value), 0)
+                uploadedCoverRefs.remove(eldest.key)
                 return true
             }
             return false
@@ -159,6 +237,10 @@ class OpticalArchiveRenderer(
     @Volatile
     private var pendingCoverBitmap: Bitmap? = null
     private val pendingSongCovers = ConcurrentLinkedQueue<Pair<Int, Bitmap>>()
+
+    /** 封面键 → 已上传位图的弱引用：同一张位图重复投递时不再重传（切换栏位时会重复投递几十张）。 */
+    private val uploadedCoverRefs = HashMap<Int, java.lang.ref.WeakReference<Bitmap>>()
+    private var activeCoverRef: java.lang.ref.WeakReference<Bitmap>? = null
 
     // ---- 曲目标签（CD 盒正面的贴纸）----
 
@@ -273,8 +355,22 @@ class OpticalArchiveRenderer(
 
     // FPS 采样供界面 HUD 展示
     @Volatile
-    var currentFps: Int = 0
-        private set
+    private var fpsValue: Int = 0
+
+    /** 最近一次出帧的时刻（纳秒）。 */
+    @Volatile
+    private var lastFrameAtNs: Long = 0L
+
+    /**
+     * 当前帧率（最近 500 ms 采样）。
+     * 按需渲染下超过 1 秒没有出帧就报 0，避免 HUD 一直显示停帧前的旧值。
+     */
+    val currentFps: Int
+        get() {
+            val last = lastFrameAtNs
+            if (last == 0L) return 0
+            return if (System.nanoTime() - last > 1_000_000_000L) 0 else fpsValue
+        }
 
     @Volatile
     var rendererInfo: String = "GLES 3.0"
@@ -307,15 +403,45 @@ class OpticalArchiveRenderer(
 
     fun setCoverBitmap(bitmap: Bitmap?) {
         pendingCoverBitmap = bitmap
+        requestRedraw()
     }
 
     /** 按封面键（栏 id × 10000 + 栏内曲目序号）缓存封面纹理，跨栏不冲突。 */
     fun setCoverForId(coverId: Int, bitmap: Bitmap) {
         pendingSongCovers.add(coverId to bitmap)
+        requestRedraw()
     }
 
     fun clearCoverTextures() {
         clearCoversRequested = true
+        requestRedraw()
+    }
+
+    /** GL 上下文重建后封面纹理句柄全部失效（位图在宿主手里，这里没有副本）。 */
+    @Volatile
+    private var coverTexturesLost = false
+
+    /**
+     * 宿主轮询用：上下文重建过就返回一次 true（只返回一次）。
+     * 宿主据此把可见封面重新送一遍；在那之前唱盘退回占位封面。
+     */
+    fun consumeCoverTexturesLost(): Boolean {
+        val lost = coverTexturesLost
+        coverTexturesLost = false
+        return lost
+    }
+
+    /**
+     * GL 上下文重建后所有 GL 对象句柄都失效：封面纹理只清句柄、不按旧编号删除
+     * （旧编号在新上下文里可能已经属于别的纹理，删掉会把别人的纹理删坏）。
+     */
+    private fun resetCoverTexturesForNewContext() {
+        activeCoverTex = 0
+        coverTexBySong.clear()
+        uploadedCoverRefs.clear()
+        activeCoverRef = null
+        clearCoversRequested = false
+        coverTexturesLost = true
     }
 
     /**
@@ -326,6 +452,7 @@ class OpticalArchiveRenderer(
      */
     fun setLabelForId(coverId: Int, title: String, artist: String, kind: String, id: String) {
         pendingLabels.add(LabelRequest(coverId, title, artist, kind, id))
+        requestRedraw()
     }
 
     /**
@@ -334,11 +461,13 @@ class OpticalArchiveRenderer(
      */
     fun setActiveLabel(title: String, artist: String, kind: String, id: String) {
         pendingLabels.add(LabelRequest(ACTIVE_LABEL_ID, title, artist, kind, id))
+        requestRedraw()
     }
 
     /** 清空全部标签纹理（换歌单 / 清缓存时调用）。 */
     fun clearLabelTextures() {
         clearLabelsRequested = true
+        requestRedraw()
     }
 
     private fun desiredRenderDimensions(): Pair<Int, Int> {
@@ -386,13 +515,30 @@ class OpticalArchiveRenderer(
         postProgramsReady = false
         postProgramsFailed = false
 
-        // 上下文重建后所有离屏目标都要重新分配。
-        ldrTarget.fbo = 0
-        taaHistory.forEach { it.fbo = 0 }
-        fsrTargets.forEach { it.fbo = 0 }
+        // 上下文重建后所有离屏目标都要重新分配：fbo 与 tex 必须一起清零。
+        // 只清 fbo 不清 tex 的话，重建时 deleteColorTarget 会按旧编号去删，
+        // 而旧编号在新上下文里可能已经属于别的纹理。
+        for (target in arrayOf(ldrTarget, *taaHistory, *fsrTargets)) {
+            target.fbo = 0
+            target.tex = 0
+            target.width = 0
+            target.height = 0
+        }
         depthCopyFbo = 0
+        depthCopyTex = 0
+        depthCopyWidth = 0
+        depthCopyHeight = 0
+        // HDR 场景目标同理：rebuildHdrFbo 在「尺寸没变」时会直接返回，
+        // 不把句柄清零就会继续用旧上下文里的 fboColorTex 编号——最终合成那一遍
+        // 会采到别的纹理，表现为整屏被拉花的贴图（上下文重建后必现）。
+        fboId = 0
+        fboColorTex = 0
+        fboDepthRb = 0
+        fboWidth = 0
+        fboHeight = 0
         taaHistoryValid = false
         prevViewProj = null
+        resetCoverTexturesForNewContext()
 
         bindUniformAndSamplers()
         createBuffersAndGeometry(loaded)
@@ -401,6 +547,9 @@ class OpticalArchiveRenderer(
         val vaos = IntArray(1)
         GLES30.glGenVertexArrays(1, vaos, 0)
         quadVao = vaos[0]
+
+        // 上下文重建后至少要出一帧（按需渲染模式下不会有「自动的下一帧」）。
+        requestRedraw()
     }
 
     /**
@@ -453,6 +602,8 @@ class OpticalArchiveRenderer(
         viewHeight = max(1, height)
         val (rw, rh) = desiredRenderDimensions()
         rebuildHdrFbo(rw, rh)
+        // 渲染分辨率可能变了：重绘一帧让新尺寸生效。
+        requestRedraw()
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -591,10 +742,17 @@ class OpticalArchiveRenderer(
 
         fpsFrames++
         val now = System.nanoTime()
+        lastFrameAtNs = now
         if (now - fpsTimerNs >= 500_000_000L) {
-            currentFps = ((fpsFrames * 1_000_000_000.0) / (now - fpsTimerNs)).toInt()
+            fpsValue = ((fpsFrames * 1_000_000_000.0) / (now - fpsTimerNs)).toInt()
             fpsFrames = 0
             fpsTimerNs = now
+        }
+
+        // 场景还在动就继续要下一帧；完全静止时不再请求，视图进入 0 FPS。
+        // FPS 采样本身不触发任何请求。
+        if (controller.needsFrame()) {
+            requestRedraw()
         }
     }
 
@@ -626,21 +784,30 @@ class OpticalArchiveRenderer(
                 GLES30.glDeleteTextures(ids.size, ids, 0)
                 coverTexBySong.clear()
             }
+            uploadedCoverRefs.clear()
+            activeCoverRef = null
         }
         pendingCoverBitmap?.let { bmp ->
             pendingCoverBitmap = null
-            if (!bmp.isRecycled) {
+            // 同一张位图（宿主封面缓存命中）重复投递时不重传。
+            if (!bmp.isRecycled && !(activeCoverTex != 0 && activeCoverRef?.get() === bmp)) {
                 activeCoverTex = uploadBitmapToGlTexture(activeCoverTex, bmp)
+                activeCoverRef = java.lang.ref.WeakReference(bmp)
             }
         }
-        while (true) {
+        // 每帧只上传有限张：切换栏位时的封面洪峰摊到后面几帧，不让单帧卡住。
+        var uploads = 0
+        while (uploads < MAX_COVER_UPLOADS_PER_FRAME) {
             val pair = pendingSongCovers.poll() ?: break
             val (coverId, bmp) = pair
-            if (!bmp.isRecycled) {
-                val existing = coverTexBySong[coverId] ?: 0
-                coverTexBySong[coverId] = uploadBitmapToGlTexture(existing, bmp)
-            }
+            if (bmp.isRecycled) continue
+            if (coverTexBySong.containsKey(coverId) && uploadedCoverRefs[coverId]?.get() === bmp) continue
+            val existing = coverTexBySong[coverId] ?: 0
+            coverTexBySong[coverId] = uploadBitmapToGlTexture(existing, bmp)
+            uploadedCoverRefs[coverId] = java.lang.ref.WeakReference(bmp)
+            uploads++
         }
+        if (pendingSongCovers.isNotEmpty()) requestRedraw()
     }
 
     /**
@@ -663,7 +830,9 @@ class OpticalArchiveRenderer(
             activeLabelContent = null
             labelContentBySong.clear()
         }
-        while (true) {
+        // 每帧只生成有限张标签：位图渲染 + 上传 + mip 链都不便宜，切换栏位时不能一帧全做完。
+        var renders = 0
+        while (renders < MAX_LABEL_UPLOADS_PER_FRAME) {
             val request = pendingLabels.poll() ?: break
             val content = LabelContent(request.coverId, request.title, request.artist, request.kind, request.id)
             if (request.coverId == ACTIVE_LABEL_ID) {
@@ -680,7 +849,9 @@ class OpticalArchiveRenderer(
                 val existing = labelTexBySong[request.coverId] ?: 0
                 labelTexBySong[request.coverId] = renderLabelTexture(existing, content)
             }
+            renders++
         }
+        if (pendingLabels.isNotEmpty()) requestRedraw()
     }
 
     /**

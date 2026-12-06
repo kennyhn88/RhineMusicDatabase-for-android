@@ -80,12 +80,16 @@ data class RhineFonts(
     val bold: FontFamily,
 )
 
-enum class ArchiveSlotKey {
-    LIKED,
-    LANE2,
-    LANE3,
-    ALBUMS,
-    SEARCH,
+/**
+ * 资料库选项。声明顺序是页签显示顺序；[archiveLane] 是它在 3D 场景里的栏号，
+ * 与 Qt 安卓端一致（搜索 0 / 喜欢 1 / 每日 2 / 雷达 3 / 专辑 4）。
+ */
+enum class ArchiveSlotKey(val archiveLane: Int) {
+    LIKED(1),
+    LANE2(2),
+    LANE3(3),
+    ALBUMS(4),
+    SEARCH(0),
 }
 
 @Immutable

@@ -3,6 +3,9 @@ package rhine.music.database.kotlin.audio
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -45,6 +48,42 @@ class RhineMediaService : MediaSessionService() {
         /** 系统媒体按键「上一首」回调（由 RhineAudioPlayer 注册）。 */
         @Volatile
         var onPrevRequested: (() -> Unit)? = null
+
+        /**
+         * 最近一次「准备播放」的时刻（毫秒）。
+         * 界面启动时用它判断遗留播放是否早于界面销毁：早于才停，晚于（通知栏新起）不动。
+         */
+        @Volatile
+        var lastPlayReadyAtMs: Long = 0L
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        /**
+         * 界面启动时调用：若服务里还留着「界面关闭之前就在播」的播放，直接暂停（带淡出）。
+         *
+         * 走服务侧而不是界面侧媒体控制器：控制器的曲目数与播放意图是异步同步的，
+         * 界面刚连上时常常还读不到真实状态。返回是否真的下了暂停。
+         */
+        fun pauseLegacyPlayback(uiDestroyedAtMs: Long): Boolean {
+            val service = activeService
+            val player = service?.mediaSession?.player
+            val playing = player?.let { runCatching { it.mediaItemCount > 0 && it.playWhenReady }.getOrDefault(false) } ?: false
+            Log.i(
+                "RhineStartup",
+                "legacyPlayback service=${service != null} player=${player != null} playing=$playing " +
+                    "playReadyAt=$lastPlayReadyAtMs uiDestroyedAt=$uiDestroyedAtMs",
+            )
+            if (service == null || player == null) return false
+            if (!playing) return false
+            if (lastPlayReadyAtMs !in 1..uiDestroyedAtMs) return false
+            mainHandler.post {
+                fadeProcessor.triggerFadeOut(160L)
+                mainHandler.postDelayed({
+                    runCatching { service.mediaSession?.player?.pause() }
+                }, 180L)
+            }
+            return true
+        }
 
         const val USER_AGENT = "RhineMusicDatabase-Kotlin/1.3.30"
         const val DEFAULT_CACHE_LIMIT_MB = 512
@@ -256,6 +295,12 @@ class RhineMediaService : MediaSessionService() {
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
+
+        exo.addListener(object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady) lastPlayReadyAtMs = System.currentTimeMillis()
+            }
+        })
 
         val forwarding = RhineForwardingPlayer(exo)
         exoPlayer = exo
