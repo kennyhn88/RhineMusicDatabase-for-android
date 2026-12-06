@@ -119,7 +119,7 @@ badging = subprocess.run(
 ).stdout
 # aapt2 的 badging 用单引号包值，第一行就是 package 行。
 check(
-    "package: name='com.rmd4a.app'" in badging,
+    "package: name='com.kenny.rmd4a.app'" in badging,
     f"unexpected package: {badging.splitlines()[0] if badging else '(empty)'}",
 )
 check("minSdkVersion:'28'" in badging, "minSdk is not 28")
@@ -144,7 +144,7 @@ allowed = {
     # Android 13+ 运行时权限，拒绝时只是通知不显示。
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.WAKE_LOCK",
-    "com.rmd4a.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+    "com.kenny.rmd4a.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
     # Clarity 的传递依赖 com.android.installreferrer 自己声明的权限。它由 Play 商店
     # 按 signature 级授予，非 Play 分发的设备上等于没有；我们没有主动申请它，
     # 也无法在应用内取得。这条是清单合并带进来的，不是新增能力。

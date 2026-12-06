@@ -21,7 +21,7 @@ option(RHINE_ENABLE_D3D12_BACKEND "Build the Windows D3D12 backend and FidelityF
 add_compile_definitions(RHINE_ENABLE_D3D12_BACKEND=$<BOOL:${RHINE_ENABLE_D3D12_BACKEND}>)
 set(RHINE_APPLICATION_ID "rhine.music.database")
 if(ANDROID)
-    set(RHINE_APPLICATION_ID "com.rmd4a.app")
+    set(RHINE_APPLICATION_ID "com.kenny.rmd4a.app")
 endif()
 # 移动端（iOS / Android）共用一个判定：两者都没有独立的播放服务进程、都不构建桌面回归。 平台专有的差异（框架、包格式、入口）仍在下面对应分支里单独处理。
 if(ANDROID OR IOS)

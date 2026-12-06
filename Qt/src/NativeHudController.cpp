@@ -510,9 +510,21 @@ void NativeHud::lxImportFromUrl(const QString &url) {
                                 return;
                             }
                             const auto body = response["body"].toObject();
+                            // worker 把插件路由失败包进正常回包 body {code, message}，
+                            // 不是传输错误：只看 error 会把 409/400/502 当成功，拼出空
+                            // 名字的“已导入 ，已切换为当前源”，列表也不变——这就是在线
+                            // 导入“没反应”的根因（播放解析 resolveViaLx 早已这样判）。
+                            if (body.contains("code") && body["code"].toInt(200) != 200) {
+                                owner->lxStatusMessage =
+                                    body["message"].toString(QStringLiteral("导入失败，请重试"));
+                                host->invalidate();
+                                return;
+                            }
+                            const auto imported = body["imported"].toObject();
                             owner->lxStatusMessage =
-                                QStringLiteral("已导入 ") +
-                                body["imported"].toObject()["name"].toString() + QStringLiteral("，已切换为当前源");
+                                (body["alreadyImported"].toBool() ? QStringLiteral("已导入过 ")
+                                                                 : QStringLiteral("已导入 ")) +
+                                imported["name"].toString() + QStringLiteral("，已切换为当前源");
                             owner->lxApplyHosts(body);
                             owner->refreshLxStatus();
                         });
@@ -1032,8 +1044,14 @@ void NativeHud::action(QString value) {
                                     owner->lxStatusMessage = error;
                                 } else {
                                     const auto body = response["body"].toObject();
-                                    owner->lxStatusMessage = QStringLiteral("已切换自定义源");
-                                    owner->lxApplyHosts(body);
+                                    // 与 lxImportFromUrl 同一根因：路由失败在 body.code 里。
+                                    if (body.contains("code") && body["code"].toInt(200) != 200) {
+                                        owner->lxStatusMessage =
+                                            body["message"].toString(QStringLiteral("切换失败，请重试"));
+                                    } else {
+                                        owner->lxStatusMessage = QStringLiteral("已切换自定义源");
+                                        owner->lxApplyHosts(body);
+                                    }
                                 }
                                 owner->refreshLxStatus();
                             });
@@ -1052,8 +1070,14 @@ void NativeHud::action(QString value) {
                                     owner->lxStatusMessage = error;
                                 } else {
                                     const auto body = response["body"].toObject();
-                                    owner->lxStatusMessage = QStringLiteral("已删除自定义源");
-                                    owner->lxApplyHosts(body);
+                                    // 与 lxImportFromUrl 同一根因：路由失败在 body.code 里。
+                                    if (body.contains("code") && body["code"].toInt(200) != 200) {
+                                        owner->lxStatusMessage =
+                                            body["message"].toString(QStringLiteral("删除失败，请重试"));
+                                    } else {
+                                        owner->lxStatusMessage = QStringLiteral("已删除自定义源");
+                                        owner->lxApplyHosts(body);
+                                    }
                                 }
                                 owner->refreshLxStatus();
                             });

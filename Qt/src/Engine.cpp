@@ -21,6 +21,14 @@
 #include <QPainter>
 #include <QQuickWindow>
 #include <QThread>
+#ifdef Q_OS_ANDROID
+// QNativeInterface::QAndroidApplication 声明在 qcoreapplication_platform.h，
+// 由 <QCoreApplication> 在 Android 构建下无条件拉入（与 AndroidMediaSession.cpp 同样做法）。
+#include <QJniEnvironment>
+#include <QJniObject>
+#include <QtCore/private/qandroidextras_p.h>
+#include <jni.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1635,21 +1643,90 @@ void Engine::importPluginFolder(QUrl url) {
     wake();
 }
 
+#ifdef Q_OS_ANDROID
+// Android 系统文件选择器（SAF）只给 content:// 链接：QFile 打不开，
+// QUrl::isLocalFile() 也是 false。经 ContentResolver.openInputStream() 读字节流；
+// 选择器当次授权即够用，不需要额外权限。
+QString readAndroidContentUri(const QUrl &url) {
+    const QJniObject context(QNativeInterface::QAndroidApplication::context());
+    if (!context.isValid()) {
+        return {};
+    }
+    const QJniObject uri = QJniObject::callStaticObjectMethod(
+        "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;",
+        QJniObject::fromString(url.toString()).object<jstring>());
+    if (!uri.isValid()) {
+        return {};
+    }
+    const QJniObject resolver =
+        context.callObjectMethod("getContentResolver", "()Landroid/content/ContentResolver;");
+    if (!resolver.isValid()) {
+        return {};
+    }
+    const QJniObject stream = resolver.callObjectMethod(
+        "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", uri.object());
+    if (!stream.isValid()) {
+        return {};
+    }
+    QJniEnvironment env;
+    QByteArray data;
+    const jbyteArray buffer = env->NewByteArray(8192);
+    if (!buffer) {
+        return {};
+    }
+    while (true) {
+        const jint count = stream.callMethod<jint>("read", "([B)I", buffer);
+        if (env->ExceptionCheck()) {
+            // 例如选择器授权已失效：读调用直接抛异常，返回值不可信。
+            env->ExceptionClear();
+            env->DeleteLocalRef(buffer);
+            return {};
+        }
+        if (count <= 0) {
+            break;
+        }
+        const jsize offset = data.size();
+        data.resize(offset + count);
+        env->GetByteArrayRegion(buffer, 0, count, reinterpret_cast<jbyte *>(data.data() + offset));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(buffer);
+            return {};
+        }
+    }
+    env->DeleteLocalRef(buffer);
+    stream.callMethod<void>("close", "()V");
+    return QString::fromUtf8(data);
+}
+#endif
+
 // 洛雪自定义源：读本地 .js 全文，逐个调 /lx/import（后导入的自动成为当前源）。
 // 串行导入：插件的导入是“读 state.json → 写文件 → 写 state.json”，并行会互相覆盖。
 void Engine::importLxScript(QList<QUrl> urls) {
     QStringList scripts;
     for (const auto &url : urls) {
-        if (!url.isLocalFile()) {
-            continue;
+        QString text;
+        if (url.isLocalFile()) {
+            QFile file(url.toLocalFile());
+            if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                text = QString::fromUtf8(file.readAll());
+            }
         }
-        QFile file(url.toLocalFile());
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            continue;
+#ifdef Q_OS_ANDROID
+        else if (url.scheme() == QLatin1String("content")) {
+            // 见 readAndroidContentUri：SAF 给的 content:// 链接只能这样读。
+            text = readAndroidContentUri(url);
         }
-        scripts.append(QString::fromUtf8(file.readAll()));
+#endif
+        // 读不到就跳过这一个；全部读不到时下面给明确提示，不再悄悄 return。
+        if (!text.isEmpty()) {
+            scripts.append(text);
+        }
     }
     if (scripts.isEmpty()) {
+        app->hud.lxStatusMessage =
+            QStringLiteral("未能读取所选 .js 文件，请用系统文件选择器重新选择");
+        wake();
         return;
     }
     auto remaining = std::make_shared<QStringList>(scripts);
@@ -1671,10 +1748,20 @@ void Engine::importLxScript(QList<QUrl> urls) {
                                  owner->app->hud.lxStatusMessage = error;
                              } else {
                                  const auto body = response["body"].toObject();
-                                 owner->app->hud.lxStatusMessage =
-                                     QStringLiteral("已导入 ") +
-                                     body["imported"].toObject()["name"].toString() +
-                                     QStringLiteral("，已切换为当前源");
+                                 // 与 lxImportFromUrl 同一根因：路由失败在 body.code 里，
+                                 // 只看 error 会把 400 当成功，拼出空名字的“已导入 ”。
+                                 if (body.contains("code") && body["code"].toInt(200) != 200) {
+                                     owner->app->hud.lxStatusMessage =
+                                         body["message"].toString(QStringLiteral("导入失败，请重试"));
+                                 } else {
+                                     const auto imported = body["imported"].toObject();
+                                     owner->app->hud.lxStatusMessage =
+                                         (body["alreadyImported"].toBool()
+                                              ? QStringLiteral("已导入过 ")
+                                              : QStringLiteral("已导入 ")) +
+                                         imported["name"].toString() +
+                                         QStringLiteral("，已切换为当前源");
+                                 }
                              }
                              (*importNext)();
                          });

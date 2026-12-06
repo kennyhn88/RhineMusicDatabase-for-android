@@ -1322,7 +1322,9 @@ async function dispatchNative(operation, args) {
 }
 
 /* 导入共享路径：/lx/import（脚本全文）与 /lx/importUrl（先下载再导入）共用。 */
-/* 桌面端规则：解析头部、内容重复报错、上限 20 个、导入后自动切为当前源。  */
+/* 桌面端规则：解析头部、上限 20 个、导入后自动切为当前源。内容重复时不报错： */
+/* 直接切到已有的那条并返回成功——用户重复粘贴同一地址（例如随包星海）时，  */
+/* 界面应显示“已导入过”，而不是悄悄失败。                                   */
 async function importScript(host, script) {
     if (typeof script !== 'string' || !script.trim()) throw fail(400, '缺少自定义源脚本内容');
     if (Buffer.byteLength(script, 'utf8') > MAX_SCRIPT_BYTES) {
@@ -1331,18 +1333,35 @@ async function importScript(host, script) {
     const info = parseScriptInfo(script);
     const sha256 = crypto.createHash('sha256').update(script).digest('hex');
     const stored = listStoredScripts(host);
-    if (stored.some((entry) => entry.sha256 === sha256)) throw fail(409, '该自定义源脚本已导入');
     // 旧条目没有 sha256 字段时按文件内容比对。
-    for (const entry of stored) {
-        if (entry.sha256) continue;
-        try {
-            const existing = fs.readFileSync(path.join(dataDir(host), entry.file), 'utf8');
-            if (crypto.createHash('sha256').update(existing).digest('hex') === sha256) {
-                throw fail(409, '该自定义源脚本已导入');
+    let duplicate = stored.find((entry) => entry.sha256 === sha256) || null;
+    if (!duplicate) {
+        for (const entry of stored) {
+            if (entry.sha256) continue;
+            try {
+                const existing = fs.readFileSync(path.join(dataDir(host), entry.file), 'utf8');
+                if (crypto.createHash('sha256').update(existing).digest('hex') === sha256) {
+                    duplicate = entry;
+                    break;
+                }
+            } catch (error) {
+                // 读不到旧文件时跳过，不影响新导入。
             }
-        } catch (error) {
-            if (error && error.code === 409) throw error;
         }
+    }
+    if (duplicate) {
+        const state = readState(host);
+        state.activeId = duplicate.id;
+        writeState(host, state);
+        invalidateRuntime();
+        const runtime = await loadRuntime(host);
+        return {
+            imported: { ...duplicate, hosts: extractScriptHosts(script) },
+            alreadyImported: true,
+            inited: !!runtime.sources,
+            sources: runtime.sources,
+            hosts: extractScriptHosts(script),
+        };
     }
     if (stored.length >= MAX_SCRIPTS) throw fail(400, '自定义源最多导入 20 个，请先删除不用的');
     const id = scriptId();

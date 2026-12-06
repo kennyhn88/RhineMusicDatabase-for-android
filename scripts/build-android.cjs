@@ -36,6 +36,10 @@ const isWin = process.platform === 'win32';
 const defaultPython = process.env.PYTHON || (isWin ? 'python' : 'python3');
 const keystore = process.env.RHINE_DEBUG_KEYSTORE || path.join(work, 'debug.keystore');
 const keystoreAlias = process.env.RHINE_DEBUG_ALIAS || 'rhine-debug';
+// 调试密钥的密码：默认 'android'（与现生成的 keystore 一致）；固定密钥那套由
+// workflow 从 Secret 注入，未注入时保持默认，不把密码写进日志。
+const keystoreStorePass = process.env.RHINE_DEBUG_STOREPASS || 'android';
+const keystoreKeyPass = process.env.RHINE_DEBUG_KEYPASS || 'android';
 // 发布密钥：两个文件同时存在才启用（缺密码文件时安静回退到调试密钥）。
 // 它们是 .gitignore 覆盖的本地文件，脚本绝不把密码读进日志或拼进 pass: 字面量。
 const releaseKeystore = path.resolve('Rhine-Music-Database.key');
@@ -476,9 +480,9 @@ if (unsigned) {
                   '--ks-key-alias',
                   keystoreAlias,
                   '--ks-pass',
-                  'pass:android',
+                  `pass:${keystoreStorePass}`,
                   '--key-pass',
-                  'pass:android',
+                  `pass:${keystoreKeyPass}`,
               ]),
         '--min-sdk-version',
         '26',

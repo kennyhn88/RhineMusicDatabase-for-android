@@ -150,16 +150,23 @@ qt_add_resources(
     ${rhineAndroidResourceFiles})
 
 # 版本号：Android 的 versionCode 是单调整数，用 major.minor.patch 直接拼出来，
-# 这样"版本高 → code 大"始终成立（0.4.0 → 400）。
-math(EXPR RHINE_ANDROID_VERSION_CODE
-    "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
+# 这样"版本高 → code 大"始终成立（0.4.0 → 400）。开发版是 0.0.0，拼出来是 0，
+# androiddeployqt 会把它抬成 1——于是每版 versionCode 都是 1；再叠加每次 CI
+# 现生成的调试密钥不同，Android 就拒绝覆盖安装。CI 用 RHINE_ANDROID_VERSION_CODE
+#（GITHUB_RUN_NUMBER）覆盖，保证每次构建递增、可覆盖安装。
+if(DEFINED ENV{RHINE_ANDROID_VERSION_CODE} AND NOT "$ENV{RHINE_ANDROID_VERSION_CODE}" STREQUAL "")
+    set(RHINE_ANDROID_VERSION_CODE "$ENV{RHINE_ANDROID_VERSION_CODE}")
+else()
+    math(EXPR RHINE_ANDROID_VERSION_CODE
+        "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
+endif()
 
 set_target_properties(
     RhineMusicDatabase
     PROPERTIES QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_SOURCE_DIR}/Qt/android"
     QT_ANDROID_ABIS arm64-v8a
     QT_ANDROID_PACKAGE_NAME "${RHINE_APPLICATION_ID}"
-    QT_ANDROID_APP_NAME "RMD4A"
+    QT_ANDROID_APP_NAME "莱茵音乐"
     QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
     QT_ANDROID_VERSION_CODE ${RHINE_ANDROID_VERSION_CODE}
     # minSdk 28：Qt 6.12 的 Android 音频后端只有 AAudio，它要用

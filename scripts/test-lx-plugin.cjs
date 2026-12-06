@@ -192,7 +192,7 @@ test('脚本 host 提取与白名单判定，与 Qt allowsMediaEndpoint 规则�
     assert.equal(plugin._test.hostAllowed('not a url'), false);
 });
 
-test('/lx/import：重复内容报 409，20 个上限，导入后自动激活并返回 hosts', async (t) => {
+test('/lx/import：重复内容直接切到已有源（不报错），20 个上限，导入后自动激活并返回 hosts', async (t) => {
     const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const api = plugin.create(hostWithDataDir(tmp));
@@ -201,7 +201,14 @@ test('/lx/import：重复内容报 409，20 个上限，导入后自动激活并
     assert.equal(first.imported.name, '洛雪示例源（仅供测试）');
     // 示例脚本头注释里的 @homepage 与解析地址都在 hosts 里。
     assert.deepEqual(first.hosts, ['github.com', 'www.soundhelix.com']);
-    await assert.rejects(api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT }), /该自定义源脚本已导入/);
+    // 同一脚本再导一次：不报错，直接切到已有源并标 alreadyImported，不多出条目。
+    const again = await api.dispatchRoute('/lx/import', { script: EXAMPLE_SCRIPT });
+    assert.equal(again.alreadyImported, true);
+    assert.equal(again.imported.id, first.imported.id);
+    assert.equal(again.imported.name, '洛雪示例源（仅供测试）');
+    const afterDup = await api.dispatchRoute('/lx/status', {});
+    assert.equal(afterDup.scripts.length, 1);
+    assert.equal(afterDup.activeId, first.imported.id);
     // 20 个上限：再导 19 个名字不同的脚本（共 20 个），第 21 个拒绝。
     for (let i = 0; i < 19; i++) {
         const variant = EXAMPLE_SCRIPT.replace('洛雪示例源（仅供测试）', `测试源 ${i}`);
@@ -242,6 +249,10 @@ test('/lx/importUrl：跟随重定向、解 gzip；非 http(s) 与 404 拒绝', 
     const imported = await api.dispatchRoute('/lx/importUrl', { url: `http://127.0.0.1:${port}/redir` });
     assert.equal(imported.imported.name, '洛雪示例源（仅供测试）');
     assert.equal(imported.inited, true);
+    // 同一地址再导一次：内容重复，直接切到已有源并标 alreadyImported，不报错。
+    const again = await api.dispatchRoute('/lx/importUrl', { url: `http://127.0.0.1:${port}/script.js` });
+    assert.equal(again.alreadyImported, true);
+    assert.equal(again.imported.id, imported.imported.id);
     await assert.rejects(api.dispatchRoute('/lx/importUrl', { url: 'ftp://example.com/x.js' }), /http\(s\)/);
     await assert.rejects(
         api.dispatchRoute('/lx/importUrl', { url: `http://127.0.0.1:${port}/missing.js` }),

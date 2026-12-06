@@ -729,7 +729,7 @@ void NativeHud::lxSourcePanel(double x, double y, double width) {
         m_contentSink->field("submit", "在线导入");
     }
     text(QStringLiteral("在线导入：粘贴 .js 地址（http/https），按回车导入"), left, y + 278, 14);
-    text(QStringLiteral("导入后自动切换为当前源；最多 20 个；重复脚本会被拒绝。"), left, y + 470, 12, "regular", 0,
+    text(QStringLiteral("导入后自动切换为当前源；最多 20 个；重复导入会直接切换到已有的源。"), left, y + 470, 12, "regular", 0,
          muted);
     button(QStringLiteral("导入本地 .js 文件"), left, y + 500, 220, 44, "lx:import-local", 14);
     button(QStringLiteral("刷新状态"), left + 236, y + 500, 130, 44, "lx:refresh", 14);

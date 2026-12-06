@@ -1,13 +1,13 @@
 # RMD4A · RHINE MUSIC DATABASE for Android
 
-**基于莱茵生命终端的音乐面板（Android 竖屏适配版 / 应用名 `RMD4A`）**
+**基于莱茵生命终端的音乐面板（Android 竖屏适配版 / 应用名 `莱茵音乐`）**
 
 > [!NOTE]
 > **移植与上游来源声明**：本项目基于上游 **[MikeQu223/Rhine-Music-Database](https://github.com/MikeQu223/Rhine-Music-Database)**（`v1.3.25`）针对 **Android 手机竖屏场景**进行专项适配、性能优化与功能增强（当前最新版本 **`RMD4A.V1.3.33` / Tag `v1.3.33`**）。仓库完整保留原项目 [MIT License](LICENSE) 及相关参考项目版权声明；Windows / macOS / Linux / iOS 原版发布请前往上游仓库获取。
 >
 > 本 Git 源码仓库**不包含**第三方音源插件目录（`MusicBridge/local-plugins/`）；Releases 发布面向 **Android（`arm64-v8a`）** 编译并实测的正式签名 APK。
 
-本项目是对《明日方舟》特别映像「莱茵生命：访问」终端界面的非官方复刻，主力发布版本基于 **Qt 6 / QML / C++** 与内嵌 Node.js 桥接运行在 **Android 9 及以上（`arm64-v8a`，`minSdk 28`）** 设备上（自 `V1.3.33` 起 Android 应用显示名为 **`RMD4A`**，应用包名为 **`com.rmd4a.app`**）。
+本项目是对《明日方舟》特别映像「莱茵生命：访问」终端界面的非官方复刻，主力发布版本基于 **Qt 6 / QML / C++** 与内嵌 Node.js 桥接运行在 **Android 9 及以上（`arm64-v8a`，`minSdk 28`）** 设备上（自 `V1.3.33` 起 Android 应用显示名为 **`RMD4A`**，应用包名为 **`com.rmd4a.app`**；后续版本显示名改为 **`莱茵音乐`**，包名改为 **`com.kenny.rmd4a.app`**，与旧包名版本并存，需手动删除旧版）。
 
 应用默认内置**塞壬唱片**（官网音源）与**本地音乐**管理，支持通过第三方插件扩展多平台检索、同步歌词、歌单与播放队列控制。**音质和播放取决于账号权限；本项目不提供音乐下载。**
 
@@ -151,7 +151,7 @@ $env:RHINE_DEBUG_ALIAS = "<keystore alias>"
 npm run build:android
 ```
 
-打包产物位于 `output/RMD4A.V1.3.33-android-arm64-v8a-signed.apk`（调试签名为无 `-signed` 后缀），脚本会自动调用 `scripts/audit-android.py` 校验 ABI、权限清单、包名（`com.rmd4a.app`）、竖屏声明、地区表资源与签名信息。
+打包产物位于 `output/RMD4A.V1.3.33-android-arm64-v8a-signed.apk`（调试签名为无 `-signed` 后缀），脚本会自动调用 `scripts/audit-android.py` 校验 ABI、权限清单、包名（`com.kenny.rmd4a.app`）、竖屏声明、地区表资源与签名信息。
 
 ---
 

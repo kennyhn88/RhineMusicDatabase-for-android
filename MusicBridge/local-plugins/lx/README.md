@@ -69,7 +69,8 @@
 
 导入规则（与 LX 桌面端 `importApi` 对齐）：脚本头注释必须有
 `@name/@description/@author/@homepage/@version`，否则按“无效的自定义源文件”
-拒绝；脚本内容按 sha256 去重，重复内容报 409；最多 20 个，超了报 400。
+拒绝；脚本内容按 sha256 去重，重复内容不报错、直接切到已有的源并返回
+`alreadyImported: true`；最多 20 个，超了报 400。
 脚本在 Node `vm` 沙箱里跑，只有 `lx.*` API，没有 DOM、没有文件系统
 访问，网络走 `lx.request`（15–60 秒超时，跟随重定向、解 gzip）。
 
@@ -139,7 +140,7 @@ Qt 侧不需要改代码：描述文件（descriptor）由构建期
   再把 `search` 按 kind 分流即可，脚本侧不用改。
 - 没有桌面端那样的“更新提醒”勾选：导入时 `allowShowUpdateAlert` 概念
   未移植；脚本更新靠重新导入新版本（内容不同即新增一条，不覆盖旧的，
-  旧的需手动删除；内容完全相同报 409）。
+  旧的需手动删除；内容完全相同直接切到已有的源）。
 - 歌单/收藏/登录/评论等网易式能力没有：lx 只声明
   `search / songs / detail / playback / lyrics / capabilities`。
 
