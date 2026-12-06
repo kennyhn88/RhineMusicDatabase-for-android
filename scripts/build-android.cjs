@@ -128,11 +128,15 @@ function createHash(file) {
 
 function prepareResources() {
     // 随 Android 包默认内置网易云音乐插件（并跳过"独立 node 可执行文件"检查）。
-    // 有 local-plugins/lx 文件夹时再加洛雪音乐源插件（干净检出没有该文件夹时
-    // 仍只带 netease，构建行为不变；lx 是本地插件包，见 .gitignore 说明）。
-    const pluginList = fs.existsSync(path.resolve('MusicBridge/local-plugins/lx'))
-        ? 'netease,lx'
-        : 'netease';
+    // 只把 local-plugins 里实际存在的文件夹列进 --plugins：bundle-plugins.cjs 会
+    // 校验"请求数 == 打包数"，列一个不存在的插件（CI 里没有 netease 文件夹，只有
+    // 提交进 fork 的 lx）会直接报 Requested plugins not found。都不存在时用 core
+    //（不打包任何插件），与上游 CI 的行为一致。
+    const wanted = ['netease', 'lx'];
+    const present = wanted.filter((id) =>
+        fs.existsSync(path.resolve('MusicBridge/local-plugins', id)),
+    );
+    const pluginList = present.length > 0 ? present.join(',') : 'core';
     run(process.execPath, ['scripts/build.cjs', '--resources-only', `--plugins=${pluginList}`], {
         env: { ...process.env, RHINE_ANDROID_BUILD: '1' },
     });
