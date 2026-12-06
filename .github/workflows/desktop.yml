@@ -645,7 +645,7 @@ jobs:
         # scripts/build-android.cjs 的默认值决定，这里不要单独设 env：本机与 CI 必须
         # 走同一份默认值，CI 单独覆盖会让两边编出不同的包。
         env:
-          RHINE_DEBUG_KEYSTORE: ${{ github.workspace }} /debug.keystore
+          RHINE_DEBUG_KEYSTORE: ${{ github.workspace }}/debug.keystore
           RHINE_DEBUG_ALIAS: rmd4a
           RHINE_DEBUG_STOREPASS: ${{ secrets.RMD_DEBUG_STOREPASS }}
           RHINE_DEBUG_KEYPASS: ${{ secrets.RMD_DEBUG_KEYPASS }}
