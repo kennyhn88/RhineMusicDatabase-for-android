@@ -644,5 +644,8 @@ jobs:
           name: RHINE-MUSIC-DATABASE-Android-arm64
           # CI 不带本地发布密钥（*.key 不入库），产物默认无后缀；带 -signed 是为了
           # 将来若把发布密钥作为 secret 提供给 CI，这个名字也能被收进来。
-          path: output/RhineMusicDatabase-*-android-arm64-v8a*.apk
+          # 注意：scripts/build-android.cjs 的产物名前缀是 RMD4A（见 release-version.cjs），
+          # 不是 RhineMusicDatabase；这里必须写 RMD4A-* 否则上传步骤找不到文件
+          #（上游最近几次 main 运行就是构建通过、上传报 No files were found）。
+          path: output/RMD4A-*-android-arm64-v8a*.apk
           if-no-files-found: error
