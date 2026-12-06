@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * 洛雪音乐源插件（lx）离线契约测试。
+ * 不联网：只覆盖 Registry 发现、manifest 白名单、脚本头解析、
+ * N_MINFO 音质映射、酷我歌词解码、vm 沙箱里的 lx API。
+ * 需要真实酷我接口的用例在 scripts/smoke-lx-plugin.cjs（另跑）。
+ *
+ * 用法：node --test scripts/test-lx-plugin.cjs
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const zlib = require('node:zlib');
+
+const root = path.resolve(__dirname, '..');
+const pluginDir = path.join(root, 'MusicBridge/local-plugins/lx');
+const plugin = require(path.join(pluginDir, 'plugin.cjs'));
+const { PluginRegistry } = require('../MusicBridge/core/registry.cjs');
+const { assertValid } = require('../MusicBridge/plugins/sdk/models.cjs');
+const { createHost } = require('../MusicBridge/core/host.cjs');
+
+const EXAMPLE_SCRIPT = fs.readFileSync(path.join(pluginDir, 'user-api.example.js'), 'utf8');
+
+function hostWithDataDir(dir) {
+    return createHost(
+        { cookies: {}, env: { LX_DATA_DIR: dir } },
+        async () => ({ body: { code: 200 }, cookies: [] }),
+    );
+}
+
+test('manifest 能被 Registry 发现，操作白名单与入口一致', () => {
+    const registry = new PluginRegistry(path.join(root, 'MusicBridge/local-plugins'), {});
+    assert.equal(registry.has('lx'), true);
+    assert.deepEqual(registry.getProblems(), []);
+    for (const operation of ['search', 'songs', 'detail', 'playback', 'lyrics', 'capabilities']) {
+        assert.equal(registry.supportsOperation('lx', operation), true, operation);
+    }
+    assert.equal(registry.supportsOperation('lx', 'login'), false);
+    const manifest = registry.list().find((entry) => entry.id === 'lx');
+    assert.equal(manifest.apiVersion, '2.0');
+    assert.equal(manifest.display.name, '洛雪音乐源');
+    assert.equal(manifest.runtime.env.LX_DATA_DIR, '$dataDir');
+});
+
+test('脚本头注释解析与 LX 桌面端一致（字段截断、缺头注释拒绝）', () => {
+    const info = plugin._test.parseScriptInfo(EXAMPLE_SCRIPT);
+    assert.equal(info.name, '洛雪示例源（仅供测试）');
+    assert.equal(info.version, '1.0.0');
+    assert.equal(info.author, 'Rhine Lab');
+    assert.throws(() => plugin._test.parseScriptInfo('lx.send("inited", {})'), /无效的自定义源文件/);
+    const longName = '/*\n * @name ' + 'x'.repeat(100) + '\n * @version 9.9.9\n */\n';
+    assert.equal(plugin._test.parseScriptInfo(longName).name.length, 27); // 24 + '...'
+});
+
+test('N_MINFO 音质映射与 LX kw/musicSearch.js 一致', () => {
+    const types = plugin._test.kwTypesFromMinfo(
+        'level:dtsx,bitrate:25000,format:mmp4,size:8.04Mb;level:ff,bitrate:2000,format:flac,size:34.55Mb;level:p,bitrate:320,format:mp3,size:11.42Mb;level:h,bitrate:128,format:mp3,size:4.57Mb',
+    );
+    assert.deepEqual(types.map((entry) => entry.type), ['128k', '320k', 'flac']);
+    assert.deepEqual(plugin._test.kwTypesFromMinfo('level:zz,bitrate:4000,format:flac,size:1Mb'), [
+        { type: 'flac24bit', size: '1Mb' },
+    ]);
+    assert.deepEqual(plugin._test.kwTypesFromMinfo(''), []);
+});
+
+test('酷我歌词解码：TP=content + zlib + base64 + yeelion 异或往返', async () => {
+    const lrc = '[00:01.00]你好\n[00:02.00]世界\n';
+    const key = Buffer.from('yeelion');
+    const raw = Buffer.from(lrc, 'utf8');
+    const xored = Buffer.alloc(raw.length);
+    for (let i = 0; i < raw.length; i++) xored[i] = raw[i] ^ key[i % key.length];
+    const payload = Buffer.concat([
+        Buffer.from('TP=content\r\nlrcx=1\r\n\r\n'),
+        zlib.deflateSync(Buffer.from(xored.toString('base64'), 'utf8')),
+    ]);
+    assert.equal(await plugin._test.decodeKwLyric(payload), lrc);
+    assert.equal(await plugin._test.decodeKwLyric(Buffer.from('not a lyric')), '');
+});
+
+test('示例脚本在 vm 沙箱里初始化，声明 kw/musicUrl，解析返回测试地址', async () => {
+    const info = plugin._test.parseScriptInfo(EXAMPLE_SCRIPT);
+    const runtime = new plugin._test.LxScriptRuntime(info, EXAMPLE_SCRIPT);
+    await runtime.init();
+    assert.deepEqual(runtime.sources, {
+        kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'flac24bit'] },
+    });
+    const url = await runtime.request('kw', 'musicUrl', {
+        type: '320k',
+        musicInfo: { name: '发如雪', singer: '周杰伦', songmid: '118990', source: 'kw', interval: '04:59' },
+    });
+    assert.equal(url, 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3');
+    await assert.rejects(runtime.request('kg', 'musicUrl', { type: '320k', musicInfo: {} }), /不支持/);
+    await assert.rejects(
+        runtime.request('kw', 'lyric', { musicInfo: {} }),
+        /不支持/,
+    );
+});
+
+test('lx.request 走 Node http，能拿到本地服务器的 JSON，crypto/zlib 工具可用', async (t) => {
+    const server = http.createServer((request, response) => {
+        if (request.url === '/json') {
+            response.setHeader('Content-Type', 'application/json');
+            response.end(JSON.stringify({ ok: true, echo: request.headers['x-test'] || '' }));
+            return;
+        }
+        response.statusCode = 404;
+        response.end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const port = server.address().port;
+    const script = [
+        '/*',
+        ' * @name 本地请求测试',
+        ' * @version 1.0.0',
+        ' */',
+        "lx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } })",
+        'lx.on("request", ({ source, action, info }) => {',
+        '  return new Promise((resolve, reject) => {',
+        `    lx.request('http://127.0.0.1:${port}/json', { headers: { "x-test": "hello" } }, (err, resp, body) => {`,
+        '      if (err) return reject(err)',
+        '      const md5 = lx.utils.crypto.md5("abc")',
+        '      if (md5 !== "900150983cd24fb0d6963f7d28e17f72") return reject(new Error("md5 mismatch"))',
+        '      if (body.ok !== true || body.echo !== "hello") return reject(new Error("bad body"))',
+        '      resolve("https://example.com/test.mp3")',
+        '    })',
+        '  })',
+        '})',
+        '',
+    ].join('\n');
+    const runtime = new plugin._test.LxScriptRuntime(plugin._test.parseScriptInfo(script), script);
+    await runtime.init();
+    assert.equal(
+        await runtime.request('kw', 'musicUrl', { type: '320k', musicInfo: {} }),
+        'https://example.com/test.mp3',
+    );
+});
+
+test('未初始化的脚本（不调 inited）会超时失败，不会无限挂起', async () => {
+    const script = '/*\n * @name 坏脚本\n * @version 1.0.0\n */\n// 故意不调用 lx.send("inited")\n';
+    const runtime = new plugin._test.LxScriptRuntime(plugin._test.parseScriptInfo(script), script);
+    await assert.rejects(runtime.init(), /初始化超时/);
+});
+
+test('插件入口：无脚本时 playback 明确报未导入，capabilities 通过模型校验', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rhine-lx-test-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const api = plugin.create(hostWithDataDir(tmp));
+    const capabilities = await api.dispatchNative('capabilities', []);
+    assertValid('capabilities', capabilities);
+    assert.equal(capabilities.search, true);
+    assert.equal(capabilities.login, false);
+    await assert.rejects(
+        api.dispatchNative('playback', [{ id: 'kw_118990', title: '发如雪', artist: '周杰伦', extensions: { lxSource: 'kw', songmid: '118990' } }, '320k', false]),
+        /未导入洛雪自定义源脚本/,
+    );
+    const status = await api.dispatchRoute('/lx/status', {});
+    assert.equal(status.inited, false);
+    assert.deepEqual(status.scripts, []);
+});

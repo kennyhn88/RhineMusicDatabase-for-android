@@ -128,7 +128,12 @@ function createHash(file) {
 
 function prepareResources() {
     // 随 Android 包默认内置网易云音乐插件（并跳过"独立 node 可执行文件"检查）。
-    run(process.execPath, ['scripts/build.cjs', '--resources-only', '--plugins=netease'], {
+    // 有 local-plugins/lx 文件夹时再加洛雪音乐源插件（干净检出没有该文件夹时
+    // 仍只带 netease，构建行为不变；lx 是本地插件包，见 .gitignore 说明）。
+    const pluginList = fs.existsSync(path.resolve('MusicBridge/local-plugins/lx'))
+        ? 'netease,lx'
+        : 'netease';
+    run(process.execPath, ['scripts/build.cjs', '--resources-only', `--plugins=${pluginList}`], {
         env: { ...process.env, RHINE_ANDROID_BUILD: '1' },
     });
     // Android 的 3D 源是独立副本 Assets/android-3d/：用同一套导出与烘焙脚本重新生成到
