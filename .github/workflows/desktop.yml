@@ -647,5 +647,5 @@ jobs:
           # 注意：scripts/build-android.cjs 的产物名前缀是 RMD4A（见 release-version.cjs），
           # 不是 RhineMusicDatabase；这里必须写 RMD4A-* 否则上传步骤找不到文件
           #（上游最近几次 main 运行就是构建通过、上传报 No files were found）。
-          path: output/RMD4A-*-android-arm64-v8a*.apk
+          path: output/RMD4A.*-android-arm64-v8a*.apk
           if-no-files-found: error
