@@ -631,12 +631,23 @@ jobs:
             output/dependencies/qt-android
             output/dependencies/openssl-android
           key: qt-android-kit-${{ steps.qt-kit-key.outputs.signature }}
+      - name: Restore debug signing keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.RMD_DEBUG_KEYSTORE_B64 }}" | base64 -d > "$GITHUB_WORKSPACE/debug.keystore"
       - name: Build, sign and audit APK
         # 打包脚本内部会重建桥接 bundle（移动端 tmpdir 改写与断言在这里执行）、
         # 下载校验 libnode.so、签名并用 audit-android.py 检查权限白名单。
         # 编译优化档位（RHINE_ANDROID_LTO / R8 / legacy packaging / 烘焙变体）统一由
         # scripts/build-android.cjs 的默认值决定，这里不要单独设 env：本机与 CI 必须
         # 走同一份默认值，CI 单独覆盖会让两边编出不同的包。
+        env:
+          RHINE_DEBUG_KEYSTORE: ${{ github.workspace }} /debug.keystore
+          RHINE_DEBUG_ALIAS: rmd4a
+          RHINE_DEBUG_STOREPASS: ${{ secrets.RMD_DEBUG_STOREPASS }}
+          RHINE_DEBUG_KEYPASS: ${{ secrets.RMD_DEBUG_KEYPASS }}
+          RHINE_ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: npm run build:android
       - name: Upload APK
         uses: actions/upload-artifact@v4
